@@ -8,6 +8,9 @@
 //! supported, with projection/journal corruption detection.
 
 use crate::canonical::{canonical_json, digest_json};
+use crate::checkpoint::{
+    checkpoint_error, commitment_for, CheckpointEnvelope, CheckpointWitness, CommitmentTip,
+};
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::effect::{EffectOutcomeV1, EffectStatus};
 use crate::identity::{
@@ -94,6 +97,13 @@ CREATE TABLE receipts (
   receipt_json TEXT NOT NULL,
   PRIMARY KEY (aggregate_id, sequence),
   UNIQUE (aggregate_id, receipt_id)
+);
+CREATE TABLE checkpoint_commitments (
+  aggregate_id TEXT PRIMARY KEY,
+  sequence INTEGER NOT NULL,
+  generation INTEGER NOT NULL,
+  last_event_hash TEXT NOT NULL,
+  commitment_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_aggregates_machine_id
   ON aggregates (machine_id, aggregate_id);
@@ -217,9 +227,11 @@ pub struct VerifySummary {
 /// consumed and dropped with its store (RAII-cleared), so it cannot fire twice,
 /// outlive its store, or affect another store. There is no environment or
 /// configuration trigger: arming requires the dedicated test-only constructor.
+/// Hooks must be `Send` so enabling test support preserves store ownership
+/// transfer between threads.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub type CrashHook = Box<dyn FnMut(&str) -> bool>;
+pub type CrashHook = Box<dyn FnMut(&str) -> bool + Send>;
 
 /// SQLite-backed runtime store. Not `Sync`; one connection per store.
 pub struct Store {
@@ -255,6 +267,19 @@ fn sqlite_synchronous_pragma() -> &'static str {
         Some("normal") => "NORMAL",
         _ => "FULL",
     }
+}
+
+fn ensure_checkpoint_schema(conn: &Connection) -> Result<(), Diagnostic> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS checkpoint_commitments (
+            aggregate_id TEXT PRIMARY KEY,
+            sequence INTEGER NOT NULL,
+            generation INTEGER NOT NULL,
+            last_event_hash TEXT NOT NULL,
+            commitment_json TEXT NOT NULL
+        )",
+    )
+    .map_err(map_sqlite)
 }
 
 fn configure(conn: &Connection, is_create: bool) -> Result<(), Diagnostic> {
@@ -407,6 +432,7 @@ impl Store {
                 format!("unknown persisted schema version `{schema}`"),
             ));
         }
+        ensure_checkpoint_schema(&conn)?;
         let store_id = StoreId(meta_value(&conn, "store_id")?);
         Ok(Store {
             conn,
@@ -448,6 +474,14 @@ impl Store {
 
     pub fn store_id(&self) -> &StoreId {
         &self.store_id
+    }
+
+    /// Read the atomically persisted commitment tip for an aggregate.
+    pub fn commitment_tip(
+        &mut self,
+        aggregate_id: &AggregateId,
+    ) -> Result<CommitmentTip, Diagnostic> {
+        load_commitment_tip(&self.conn, &self.store_id, aggregate_id)
     }
 
     /// Create a new aggregate (genesis event, generation 0) under `machine`. The
@@ -530,6 +564,7 @@ impl Store {
             &mut self.crash_hook,
             "crash.genesis.after_aggregates_insert",
         );
+        persist_commitment_after_event(&tx, &self.store_id, aggregate_id, &event, &receipt)?;
         tx.commit().map_err(map_sqlite)?;
         Ok(CommandResult {
             receipt: Some(receipt),
@@ -651,6 +686,7 @@ impl Store {
         let nonce0 = runtime::derive_nonce(&identity, aggregate_id, 0);
         insert_genesis(
             &tx,
+            &self.store_id,
             aggregate_id,
             &identity,
             (&genesis_plan.event, &genesis_plan.receipt),
@@ -661,6 +697,7 @@ impl Store {
         )?;
         commit_admission(
             tx,
+            &self.store_id,
             aggregate_id,
             &identity,
             binding.as_ref(),
@@ -736,6 +773,7 @@ impl Store {
         };
         finish_step(
             tx,
+            &self.store_id,
             &snapshot,
             step,
             binding.as_ref(),
@@ -797,6 +835,7 @@ impl Store {
         for index in 0..req.steps.len() {
             let stepped = run_transaction_step(
                 &tx,
+                &self.store_id,
                 machine,
                 req,
                 &capability,
@@ -879,6 +918,7 @@ impl Store {
         )?;
         finish_step(
             tx,
+            &self.store_id,
             &snapshot,
             step,
             binding.as_ref(),
@@ -1023,36 +1063,7 @@ impl Store {
                     rebuilt: false,
                 });
             } else {
-                // Rebuild the projection and the derived receipts.
-                let nonce = runtime::derive_nonce(&snapshot.machine, &agg, replayed.generation);
-                tx.execute(
-                    "DELETE FROM receipts WHERE aggregate_id = ?1",
-                    params![agg.0],
-                )
-                .map_err(map_sqlite)?;
-                for event in &events {
-                    let receipt = runtime::receipt_from_event(event);
-                    tx.execute(
-                        "INSERT INTO receipts (aggregate_id, sequence, receipt_id, receipt_json) VALUES (?1, ?2, ?3, ?4)",
-                        params![agg.0, event.sequence as i64, receipt.receipt_id, canonical_json(&receipt)],
-                    )
-                    .map_err(map_sqlite)?;
-                }
-                tx.execute(
-                    "UPDATE aggregates SET state = ?1, terminal = ?2, generation = ?3, nonce = ?4, effect_json = ?5, sequence = ?6, last_event_hash = ?7, last_receipt_id = ?8 WHERE aggregate_id = ?9",
-                    params![
-                        canonical_json(&replayed.state),
-                        replayed.terminal as i64,
-                        replayed.generation as i64,
-                        nonce,
-                        canonical_json(&replayed.effect),
-                        replayed.sequence as i64,
-                        replayed.last_event_hash,
-                        replayed.last_event_hash,
-                        agg.0,
-                    ],
-                )
-                .map_err(map_sqlite)?;
+                rebuild_replayed_projection(&tx, &self.store_id, &agg, &snapshot, &events, &replayed)?;
                 entries.push(ReplayEntry {
                     aggregate_id: agg,
                     sequence: replayed.sequence,
@@ -1126,6 +1137,218 @@ impl Store {
             verified: true,
         })
     }
+
+    /// Verify an authenticated checkpoint and only the journal suffix that
+    /// followed it. The checkpoint and witness are trust anchors; the mutable
+    /// SQLite commitment tip is checked only for consistency with the suffix
+    /// recomputed from the same deferred read snapshot.
+    pub fn verify_from_checkpoint(
+        &mut self,
+        machine: &dyn Machine,
+        aggregate_id: &AggregateId,
+        checkpoint: &CheckpointEnvelope,
+        witness: &dyn CheckpointWitness,
+    ) -> Result<VerifySummary, Diagnostic> {
+        witness.verify(checkpoint)?;
+        validate_checkpoint_inputs(&self.store_id.0, machine, aggregate_id, checkpoint)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite)?;
+        let tip = load_commitment_tip(&tx, &self.store_id, aggregate_id)?;
+        let snapshot = load_snapshot(&tx, aggregate_id)?;
+        verify_checkpoint_snapshot(&snapshot, machine, checkpoint, &tip)?;
+        let (events, receipts) = load_checkpoint_suffix(&tx, aggregate_id, checkpoint, &snapshot)?;
+        verify_checkpoint_suffix(&tx, checkpoint, &events, &receipts)?;
+        let commitment = extend_checkpoint_commitment(checkpoint, &events, &receipts)?;
+        if commitment != tip.commitment {
+            return Err(checkpoint_error(
+                "checkpoint.commitment",
+                "recomputed suffix commitment disagrees with the stored commitment tip",
+            ));
+        }
+        verify_checkpoint_projection(machine, aggregate_id, checkpoint, &snapshot, &events)?;
+        tx.commit().map_err(map_sqlite)?;
+        Ok(VerifySummary {
+            store_id: self.store_id.clone(),
+            aggregates: 1,
+            journal_ok: true,
+            projection_ok: true,
+            verified: true,
+        })
+    }
+}
+
+fn validate_checkpoint_inputs(
+    store_id: &str,
+    machine: &dyn Machine,
+    aggregate_id: &AggregateId,
+    checkpoint: &CheckpointEnvelope,
+) -> Result<(), Diagnostic> {
+    if checkpoint.schema_version != crate::checkpoint::CHECKPOINT_SCHEMA_VERSION
+        || checkpoint.commitment_version != crate::checkpoint::CHECKPOINT_COMMITMENT_VERSION
+        || checkpoint.store_id != store_id
+        || checkpoint.aggregate_id != aggregate_id.0
+        || checkpoint.machine != *machine.identity()
+    {
+        return Err(checkpoint_error(
+            "checkpoint.identity",
+            "checkpoint identity does not match the opened store",
+        ));
+    }
+    checkpoint.commitment.validate()?;
+    let expected_prefix_count = checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| checkpoint_error("checkpoint.sequence", "checkpoint sequence overflow"))?;
+    if checkpoint.state_digest != digest_json(&checkpoint.state)
+        || checkpoint.generation != checkpoint.sequence
+        || checkpoint.commitment.journal.leaf_count != expected_prefix_count
+        || checkpoint.commitment.receipts.leaf_count != expected_prefix_count
+        || checkpoint.commitment.pairs.leaf_count != expected_prefix_count
+        || checkpoint.nonce
+            != crate::runtime::derive_nonce(machine.identity(), aggregate_id, checkpoint.generation)
+    {
+        return Err(checkpoint_error(
+            "checkpoint.binding",
+            "checkpoint state, nonce, generation, or prefix commitment is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_checkpoint_snapshot(
+    snapshot: &AggregateSnapshot,
+    machine: &dyn Machine,
+    checkpoint: &CheckpointEnvelope,
+    tip: &CommitmentTip,
+) -> Result<(), Diagnostic> {
+    if snapshot.machine != *machine.identity() {
+        return Err(Diagnostic::new(
+            DiagnosticCode::IkMachineMismatch,
+            Some("checkpoint.machine"),
+            "the loaded machine does not match the aggregate's checkpoint identity",
+        ));
+    }
+    if snapshot.sequence < checkpoint.sequence
+        || snapshot.generation < checkpoint.generation
+        || snapshot.sequence != tip.sequence
+        || snapshot.generation != tip.generation
+        || snapshot.last_event_hash != tip.last_event_hash
+    {
+        return Err(checkpoint_error(
+            "checkpoint.tip",
+            "database projection and commitment tip do not agree with the checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+fn load_checkpoint_suffix(
+    conn: &Connection,
+    aggregate_id: &AggregateId,
+    checkpoint: &CheckpointEnvelope,
+    snapshot: &AggregateSnapshot,
+) -> Result<(Vec<JournalEvent>, Vec<Receipt>), Diagnostic> {
+    let suffix_limit = crate::checkpoint::MAX_CHECKPOINT_SUFFIX_EVENTS as i64;
+    let event_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM journal WHERE aggregate_id = ?1 AND sequence > ?2",
+            params![aggregate_id.0, checkpoint.sequence as i64],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite)?;
+    let receipt_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM receipts WHERE aggregate_id = ?1 AND sequence > ?2",
+            params![aggregate_id.0, checkpoint.sequence as i64],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite)?;
+    if event_count > suffix_limit || receipt_count > suffix_limit {
+        return Err(checkpoint_error(
+            "checkpoint.suffix.bound",
+            "checkpoint suffix exceeds the bounded replay limit",
+        ));
+    }
+    let events = load_events_after(conn, aggregate_id, checkpoint.sequence)?;
+    let receipts = load_suffix_receipts(conn, aggregate_id, checkpoint.sequence)?;
+    if events.len() as u64 != snapshot.sequence - checkpoint.sequence
+        || receipts.len() != events.len()
+    {
+        return Err(checkpoint_error(
+            "checkpoint.suffix.cardinality",
+            "suffix journal and receipt cardinality disagrees with the projection",
+        ));
+    }
+    Ok((events, receipts))
+}
+
+fn verify_checkpoint_suffix(
+    conn: &Connection,
+    checkpoint: &CheckpointEnvelope,
+    events: &[JournalEvent],
+    receipts: &[Receipt],
+) -> Result<(), Diagnostic> {
+    verify_suffix_chain(events, checkpoint)?;
+    verify_suffix_receipts(events, receipts)?;
+    verify_no_orphan_receipts(conn)?;
+    Ok(())
+}
+
+fn extend_checkpoint_commitment(
+    checkpoint: &CheckpointEnvelope,
+    events: &[JournalEvent],
+    receipts: &[Receipt],
+) -> Result<crate::checkpoint::CheckpointCommitment, Diagnostic> {
+    let mut commitment = checkpoint.commitment.clone();
+    for (event, receipt) in events.iter().zip(receipts) {
+        commitment.journal = commitment
+            .journal
+            .append(&crate::checkpoint::journal_leaf(event))?;
+        commitment.receipts = commitment
+            .receipts
+            .append(&crate::checkpoint::receipt_leaf(receipt))?;
+        commitment.pairs = commitment
+            .pairs
+            .append(&crate::checkpoint::pair_leaf(event, receipt))?;
+    }
+    Ok(commitment)
+}
+
+fn verify_checkpoint_projection(
+    machine: &dyn Machine,
+    aggregate_id: &AggregateId,
+    checkpoint: &CheckpointEnvelope,
+    snapshot: &AggregateSnapshot,
+    events: &[JournalEvent],
+) -> Result<(), Diagnostic> {
+    let (state, terminal, effect) = replay_checkpoint_suffix(machine, checkpoint, events)?;
+    let expected_final_generation = checkpoint
+        .generation
+        .checked_add(events.len() as u64)
+        .ok_or_else(|| checkpoint_error("checkpoint.generation", "generation overflow"))?;
+    let expected_last_event_hash = events
+        .last()
+        .map(|event| event.hash.as_str())
+        .unwrap_or(checkpoint.last_event_hash.as_str());
+    let nonce = crate::runtime::derive_nonce(machine.identity(), aggregate_id, snapshot.generation);
+    let matches = state == snapshot.state
+        && terminal == snapshot.terminal
+        && snapshot.generation == expected_final_generation
+        && nonce == snapshot.nonce
+        && effect == snapshot.effect
+        && snapshot.last_event_hash == expected_last_event_hash
+        && snapshot.last_receipt_id == snapshot.last_event_hash;
+    if !matches {
+        return Err(Diagnostic::new(
+            DiagnosticCode::IkProjectionCorrupt,
+            Some("checkpoint.projection"),
+            "checkpoint suffix replay disagrees with the stored projection",
+        ));
+    }
+    Ok(())
 }
 
 /// Summary returned by read-only whole-store verification (`ik store verify`).
@@ -1880,8 +2103,13 @@ fn fail_transaction(tx: Transaction, err: Diagnostic, index: usize) -> Diagnosti
 
 /// Execute one step of a transaction inside `tx`. Returns the step's result and,
 /// when it committed an event, that event with its receipt.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the extra parameter exists only in the non-default crash-test feature"
+)]
 fn run_transaction_step(
     tx: &Transaction,
+    store_id: &StoreId,
     machine: &dyn Machine,
     req: &TransactionRequest,
     capability: &Capability,
@@ -1927,6 +2155,13 @@ fn run_transaction_step(
                 #[cfg(feature = "test-support")]
                 "transaction",
             )?;
+            persist_commitment_after_event(
+                tx,
+                store_id,
+                &snapshot.aggregate_id,
+                &plan.event,
+                &plan.receipt,
+            )?;
             let committed = (plan.event.clone(), plan.receipt.clone());
             let result = CommandResult {
                 receipt: Some(plan.receipt),
@@ -1954,6 +2189,7 @@ fn run_transaction_step(
 )]
 fn commit_admission(
     tx: Transaction,
+    store_id: &StoreId,
     aggregate_id: &AggregateId,
     identity: &MachineIdentity,
     binding: Option<&Binding>,
@@ -1978,6 +2214,13 @@ fn commit_admission(
                 crash_hook,
                 #[cfg(feature = "test-support")]
                 "admit",
+            )?;
+            persist_commitment_after_event(
+                &tx,
+                store_id,
+                aggregate_id,
+                &plan.event,
+                &plan.receipt,
             )?;
             bind_operation(
                 &tx,
@@ -2169,8 +2412,13 @@ fn exact_duplicate_result(
 }
 
 /// Persist the genesis event and the aggregate projection row.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the extra parameter exists only in the non-default crash-test feature"
+)]
 fn insert_genesis(
     tx: &Transaction,
+    store_id: &StoreId,
     aggregate_id: &AggregateId,
     identity: &MachineIdentity,
     (genesis, genesis_receipt): (&runtime::JournalEvent, &Receipt),
@@ -2211,6 +2459,7 @@ fn insert_genesis(
     .map_err(map_sqlite)?;
     #[cfg(feature = "test-support")]
     fire_crash(crash_hook, "crash.genesis.after_aggregates_insert");
+    persist_commitment_after_event(tx, store_id, aggregate_id, genesis, genesis_receipt)?;
     Ok(())
 }
 
@@ -2292,8 +2541,13 @@ fn verify_operation_binding(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the extra parameters exist only in the non-default crash-test feature"
+)]
 fn finish_step(
     tx: Transaction,
+    store_id: &StoreId,
     snapshot: &AggregateSnapshot,
     step: Step,
     binding: Option<&Binding>,
@@ -2331,64 +2585,493 @@ fn finish_step(
                 note: None,
             })
         }
-        Step::Commit(plan) => {
+        Step::Commit(plan) => commit_step_plan(
+            tx,
+            store_id,
+            snapshot,
+            *plan,
+            binding,
             #[cfg(feature = "test-support")]
-            let nonce = if crate::law_mutant::is(crate::law_mutant::LawMutant::SkipNonceRotation) {
-                snapshot.nonce.clone()
-            } else {
-                runtime::derive_nonce(
-                    &snapshot.machine,
-                    &snapshot.aggregate_id,
-                    plan.event.generation,
-                )
-            };
-            #[cfg(not(feature = "test-support"))]
-            let nonce = runtime::derive_nonce(
-                &snapshot.machine,
-                &snapshot.aggregate_id,
-                plan.event.generation,
-            );
-            persist_plan(
-                &tx,
-                &snapshot.aggregate_id,
-                &plan.event,
-                &plan.receipt,
-                &plan.effect_after,
-                &plan.canonical_state,
-                &nonce,
-                #[cfg(feature = "test-support")]
-                crash_hook,
-                #[cfg(feature = "test-support")]
-                kind,
-            )?;
-            if let Some(binding) = binding {
-                let record = binding.record(&[(&plan.event, &plan.receipt)])?;
-                insert_operation(
-                    &tx,
-                    &snapshot.aggregate_id,
-                    &record,
-                    #[cfg(feature = "test-support")]
-                    crash_hook,
-                    #[cfg(feature = "test-support")]
-                    kind,
-                )?;
-            }
-            tx.commit().map_err(map_sqlite)?;
-            Ok(CommandResult {
-                receipt: Some(plan.receipt),
-                state: plan.state,
-                terminal: plan.event.terminal,
-                generation: plan.event.generation,
-                capability: Capability {
-                    generation: plan.event.generation,
-                    nonce,
-                },
-                effect: plan.effect_after,
-                mutation: true,
-                note: plan.event.note,
-            })
+            crash_hook,
+            #[cfg(feature = "test-support")]
+            kind,
+        ),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the extra parameters exist only in the non-default crash-test feature"
+)]
+fn commit_step_plan(
+    tx: Transaction,
+    store_id: &StoreId,
+    snapshot: &AggregateSnapshot,
+    plan: runtime::CommitPlan,
+    binding: Option<&Binding>,
+    #[cfg(feature = "test-support")] crash_hook: &mut Option<CrashHook>,
+    #[cfg(feature = "test-support")] kind: &str,
+) -> Result<CommandResult, Diagnostic> {
+    #[cfg(feature = "test-support")]
+    let nonce = if crate::law_mutant::is(crate::law_mutant::LawMutant::SkipNonceRotation) {
+        snapshot.nonce.clone()
+    } else {
+        runtime::derive_nonce(
+            &snapshot.machine,
+            &snapshot.aggregate_id,
+            plan.event.generation,
+        )
+    };
+    #[cfg(not(feature = "test-support"))]
+    let nonce = runtime::derive_nonce(
+        &snapshot.machine,
+        &snapshot.aggregate_id,
+        plan.event.generation,
+    );
+    persist_plan(
+        &tx,
+        &snapshot.aggregate_id,
+        &plan.event,
+        &plan.receipt,
+        &plan.effect_after,
+        &plan.canonical_state,
+        &nonce,
+        #[cfg(feature = "test-support")]
+        crash_hook,
+        #[cfg(feature = "test-support")]
+        kind,
+    )?;
+    persist_commitment_after_event(
+        &tx,
+        store_id,
+        &snapshot.aggregate_id,
+        &plan.event,
+        &plan.receipt,
+    )?;
+    bind_operation(
+        &tx,
+        &snapshot.aggregate_id,
+        binding,
+        &[(&plan.event, &plan.receipt)],
+        #[cfg(feature = "test-support")]
+        crash_hook,
+        #[cfg(feature = "test-support")]
+        kind,
+    )?;
+    tx.commit().map_err(map_sqlite)?;
+    Ok(CommandResult {
+        receipt: Some(plan.receipt),
+        state: plan.state,
+        terminal: plan.event.terminal,
+        generation: plan.event.generation,
+        capability: Capability {
+            generation: plan.event.generation,
+            nonce,
+        },
+        effect: plan.effect_after,
+        mutation: true,
+        note: plan.event.note,
+    })
+}
+
+fn rebuild_replayed_projection(
+    tx: &Transaction,
+    store_id: &StoreId,
+    agg: &AggregateId,
+    snapshot: &AggregateSnapshot,
+    events: &[JournalEvent],
+    replayed: &Replayed,
+) -> Result<(), Diagnostic> {
+    let nonce = runtime::derive_nonce(&snapshot.machine, agg, replayed.generation);
+    tx.execute(
+        "DELETE FROM receipts WHERE aggregate_id = ?1",
+        params![agg.0],
+    )
+    .map_err(map_sqlite)?;
+    for event in events {
+        let receipt = runtime::receipt_from_event(event);
+        tx.execute(
+            "INSERT INTO receipts (aggregate_id, sequence, receipt_id, receipt_json) VALUES (?1, ?2, ?3, ?4)",
+            params![agg.0, event.sequence as i64, receipt.receipt_id, canonical_json(&receipt)],
+        )
+        .map_err(map_sqlite)?;
+    }
+    tx.execute(
+        "UPDATE aggregates SET state = ?1, terminal = ?2, generation = ?3, nonce = ?4, effect_json = ?5, sequence = ?6, last_event_hash = ?7, last_receipt_id = ?8 WHERE aggregate_id = ?9",
+        params![
+            canonical_json(&replayed.state),
+            replayed.terminal as i64,
+            replayed.generation as i64,
+            nonce,
+            canonical_json(&replayed.effect),
+            replayed.sequence as i64,
+            replayed.last_event_hash,
+            replayed.last_event_hash,
+            agg.0,
+        ],
+    )
+    .map_err(map_sqlite)?;
+    rebuild_aggregate_commitment(tx, store_id, agg, events)
+}
+
+fn rebuild_aggregate_commitment(
+    tx: &Transaction,
+    store_id: &StoreId,
+    aggregate_id: &AggregateId,
+    events: &[JournalEvent],
+) -> Result<(), Diagnostic> {
+    let Some(last) = events.last() else {
+        return Ok(());
+    };
+    let rebuilt_tip = rebuild_commitment_tip(tx, store_id, aggregate_id, last)?;
+    persist_commitment_tip(tx, aggregate_id, &rebuilt_tip)
+}
+
+fn persist_commitment_after_event(
+    tx: &Transaction,
+    store_id: &StoreId,
+    aggregate_id: &AggregateId,
+    event: &JournalEvent,
+    receipt: &Receipt,
+) -> Result<(), Diagnostic> {
+    let next = match load_commitment_tip_optional(tx, store_id, aggregate_id)? {
+        Some(mut tip)
+            if tip.sequence.checked_add(1) == Some(event.sequence)
+                && tip.generation.checked_add(1) == Some(event.generation)
+                && tip.last_event_hash == event.prev_hash =>
+        {
+            tip.commitment.journal = tip
+                .commitment
+                .journal
+                .append(&crate::checkpoint::journal_leaf(event))?;
+            tip.commitment.receipts = tip
+                .commitment
+                .receipts
+                .append(&crate::checkpoint::receipt_leaf(receipt))?;
+            tip.commitment.pairs = tip
+                .commitment
+                .pairs
+                .append(&crate::checkpoint::pair_leaf(event, receipt))?;
+            tip.sequence = event.sequence;
+            tip.generation = event.generation;
+            tip.last_event_hash = event.hash.clone();
+            tip
+        }
+        Some(_) | None => rebuild_commitment_tip(tx, store_id, aggregate_id, event)?,
+    };
+    persist_commitment_tip(tx, aggregate_id, &next)
+}
+
+fn persist_commitment_tip(
+    tx: &Transaction,
+    aggregate_id: &AggregateId,
+    tip: &CommitmentTip,
+) -> Result<(), Diagnostic> {
+    let commitment_json = canonical_json(&tip.commitment);
+    tx.execute(
+        "INSERT INTO checkpoint_commitments
+            (aggregate_id, sequence, generation, last_event_hash, commitment_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(aggregate_id) DO UPDATE SET
+            sequence = excluded.sequence,
+            generation = excluded.generation,
+            last_event_hash = excluded.last_event_hash,
+            commitment_json = excluded.commitment_json",
+        params![
+            aggregate_id.0,
+            checked_persist_i64("checkpoint.sequence", tip.sequence)?,
+            checked_persist_i64("checkpoint.generation", tip.generation)?,
+            tip.last_event_hash,
+            commitment_json,
+        ],
+    )
+    .map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn rebuild_commitment_tip(
+    tx: &Transaction,
+    store_id: &StoreId,
+    aggregate_id: &AggregateId,
+    event: &JournalEvent,
+) -> Result<CommitmentTip, Diagnostic> {
+    let events = load_events(tx, aggregate_id)?;
+    let receipts: Vec<Receipt> = events.iter().map(runtime::receipt_from_event).collect();
+    let commitment = commitment_for(events.iter().zip(&receipts))?;
+    Ok(CommitmentTip {
+        store_id: store_id.0.clone(),
+        aggregate_id: aggregate_id.0.clone(),
+        sequence: event.sequence,
+        generation: event.generation,
+        last_event_hash: event.hash.clone(),
+        commitment,
+    })
+}
+
+fn load_commitment_tip(
+    conn: &Connection,
+    store_id: &StoreId,
+    aggregate_id: &AggregateId,
+) -> Result<CommitmentTip, Diagnostic> {
+    load_commitment_tip_optional(conn, store_id, aggregate_id)?.ok_or_else(|| {
+        checkpoint_error(
+            "checkpoint.commitment.missing",
+            "aggregate has no persisted commitment tip",
+        )
+    })
+}
+
+fn load_commitment_tip_optional(
+    conn: &Connection,
+    store_id: &StoreId,
+    aggregate_id: &AggregateId,
+) -> Result<Option<CommitmentTip>, Diagnostic> {
+    let row = conn
+        .query_row(
+            "SELECT sequence, generation, last_event_hash, commitment_json
+             FROM checkpoint_commitments WHERE aggregate_id = ?1",
+            params![aggregate_id.0],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sqlite)?;
+    let Some((sequence, generation, last_event_hash, commitment_json)) = row else {
+        return Ok(None);
+    };
+    let commitment: crate::checkpoint::CheckpointCommitment =
+        serde_json::from_str(&commitment_json).map_err(|error| {
+            checkpoint_error(
+                "checkpoint.commitment.decode",
+                format!("persisted commitment decode failed: {error}"),
+            )
+        })?;
+    let tip = CommitmentTip {
+        store_id: store_id.0.clone(),
+        aggregate_id: aggregate_id.0.clone(),
+        sequence: checked_u64(
+            DiagnosticCode::IkProjectionCorrupt,
+            "checkpoint.negative_sequence",
+            "checkpoint sequence",
+            sequence,
+        )?,
+        generation: checked_u64(
+            DiagnosticCode::IkProjectionCorrupt,
+            "checkpoint.negative_generation",
+            "checkpoint generation",
+            generation,
+        )?,
+        last_event_hash,
+        commitment,
+    };
+    tip.commitment.validate()?;
+    Ok(Some(tip))
+}
+
+fn load_events_after(
+    conn: &Connection,
+    aggregate_id: &AggregateId,
+    sequence: u64,
+) -> Result<Vec<JournalEvent>, Diagnostic> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sequence, generation, hash, prev_hash, event_json
+             FROM journal
+             WHERE aggregate_id = ?1 AND sequence > ?2
+             ORDER BY sequence",
+        )
+        .map_err(map_sqlite)?;
+    let rows = stmt
+        .query_map(params![aggregate_id.0, sequence as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(map_sqlite)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let tuple = row.map_err(map_sqlite)?;
+        events.push(decode_suffix_event(aggregate_id, tuple)?);
+    }
+    Ok(events)
+}
+
+fn decode_suffix_event(
+    aggregate_id: &AggregateId,
+    (stored_sequence, stored_generation, hash, prev_hash, json): (i64, i64, String, String, String),
+) -> Result<JournalEvent, Diagnostic> {
+    let event: JournalEvent = serde_json::from_str(&json).map_err(|error| {
+        Diagnostic::new(
+            DiagnosticCode::IkJournalCorrupt,
+            Some("journal.decode"),
+            format!("suffix event decode failed: {error}"),
+        )
+    })?;
+    let event_sequence = checked_u64(
+        DiagnosticCode::IkJournalCorrupt,
+        "journal.negative_sequence",
+        "suffix event sequence",
+        stored_sequence,
+    )?;
+    let event_generation = checked_u64(
+        DiagnosticCode::IkJournalCorrupt,
+        "journal.negative_generation",
+        "suffix event generation",
+        stored_generation,
+    )?;
+    if event.sequence != event_sequence
+        || event.generation != event_generation
+        || event.hash != hash
+        || event.prev_hash != prev_hash
+        || event.aggregate_id != *aggregate_id
+    {
+        return Err(Diagnostic::new(
+            DiagnosticCode::IkJournalCorrupt,
+            Some("journal.columns"),
+            "suffix journal row columns disagree with its event payload",
+        ));
+    }
+    Ok(event)
+}
+
+fn load_suffix_receipts(
+    conn: &Connection,
+    aggregate_id: &AggregateId,
+    sequence: u64,
+) -> Result<Vec<Receipt>, Diagnostic> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sequence, receipt_id, receipt_json
+             FROM receipts
+             WHERE aggregate_id = ?1 AND sequence > ?2
+             ORDER BY sequence",
+        )
+        .map_err(map_sqlite)?;
+    let rows = stmt
+        .query_map(params![aggregate_id.0, sequence as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_sqlite)?;
+    let mut receipts = Vec::new();
+    for row in rows {
+        let (stored_sequence, receipt_id, json) = row.map_err(map_sqlite)?;
+        let receipt: Receipt = serde_json::from_str(&json).map_err(|error| {
+            Diagnostic::new(
+                DiagnosticCode::IkProjectionCorrupt,
+                Some("receipts.decode"),
+                format!("suffix receipt decode failed: {error}"),
+            )
+        })?;
+        let receipt_sequence = checked_u64(
+            DiagnosticCode::IkProjectionCorrupt,
+            "receipts.negative_sequence",
+            "suffix receipt sequence",
+            stored_sequence,
+        )?;
+        if receipt.sequence != receipt_sequence
+            || receipt.receipt_id != receipt_id
+            || receipt.aggregate_id != *aggregate_id
+        {
+            return Err(Diagnostic::new(
+                DiagnosticCode::IkProjectionCorrupt,
+                Some("receipts.columns"),
+                "suffix receipt row columns disagree with its receipt payload",
+            ));
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
+}
+
+fn verify_suffix_chain(
+    events: &[JournalEvent],
+    checkpoint: &CheckpointEnvelope,
+) -> Result<(), Diagnostic> {
+    let mut expected_sequence = checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| checkpoint_error("checkpoint.sequence", "checkpoint sequence overflow"))?;
+    let mut previous_hash = checkpoint.last_event_hash.as_str();
+    for event in events {
+        if event.sequence != expected_sequence
+            || event.generation != expected_sequence
+            || event.prev_hash != previous_hash
+            || crate::runtime::recompute_event_hash(event) != event.hash
+        {
+            return Err(Diagnostic::new(
+                DiagnosticCode::IkJournalCorrupt,
+                Some("checkpoint.suffix.chain"),
+                format!(
+                    "suffix hash chain is invalid at sequence {}",
+                    event.sequence
+                ),
+            ));
+        }
+        expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or_else(|| checkpoint_error("checkpoint.sequence", "suffix sequence overflow"))?;
+        previous_hash = &event.hash;
+    }
+    Ok(())
+}
+
+fn verify_suffix_receipts(events: &[JournalEvent], receipts: &[Receipt]) -> Result<(), Diagnostic> {
+    for (event, receipt) in events.iter().zip(receipts) {
+        if runtime::receipt_from_event(event) != *receipt {
+            return Err(Diagnostic::new(
+                DiagnosticCode::IkProjectionCorrupt,
+                Some("checkpoint.suffix.receipt"),
+                format!("suffix receipt disagrees at sequence {}", event.sequence),
+            ));
         }
     }
+    Ok(())
+}
+
+fn replay_checkpoint_suffix(
+    machine: &dyn Machine,
+    checkpoint: &CheckpointEnvelope,
+    events: &[JournalEvent],
+) -> Result<(Value, bool, EffectStatus), Diagnostic> {
+    let mut state = checkpoint.state.clone();
+    let mut terminal = checkpoint.terminal;
+    let mut effect = checkpoint.effect.clone();
+    for event in events {
+        check_machine_identity(machine, event)?;
+        if event.event_kind == runtime::EventKind::KernelRecord {
+            effect = replay_kernel_record(&state, terminal, &effect, event)?;
+        } else if event.event_kind == runtime::EventKind::DomainCommand {
+            let (next_state, next_terminal, next_effect) =
+                replay_domain_event(machine, &state, &effect, event)?;
+            state = next_state;
+            terminal = next_terminal;
+            effect = next_effect;
+        } else {
+            return Err(Diagnostic::new(
+                DiagnosticCode::IkReplayMismatch,
+                Some("checkpoint.suffix.event_kind"),
+                format!(
+                    "suffix contains an invalid event kind at sequence {}",
+                    event.sequence
+                ),
+            ));
+        }
+    }
+    Ok((state, terminal, effect))
 }
 
 fn aggregate_ids(conn: &Connection, only: Option<&AggregateId>) -> Result<Vec<String>, Diagnostic> {

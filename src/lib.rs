@@ -20,6 +20,7 @@
 pub mod analysis;
 pub mod canonical;
 pub mod census;
+pub mod checkpoint;
 pub mod cli;
 pub mod codegen;
 pub mod declarative;
@@ -59,6 +60,10 @@ pub mod store_verify;
 
 pub mod prelude {
     pub use crate::canonical::{canonical_json, digest_json, sha256_hex};
+    pub use crate::checkpoint::{
+        canonical_unsigned_checkpoint, commitment_for, journal_leaf, pair_leaf, receipt_leaf,
+        CheckpointCommitment, CheckpointEnvelope, CheckpointWitness, CommitmentTip, MmrState,
+    };
     pub use crate::diagnostic::{Diagnostic, DiagnosticCode};
     pub use crate::effect::{EffectIntentV1, EffectOutcomeV1, EffectStatus};
     pub use crate::external::{ExternalMachine, ReducerIdentity, WorkerSpec};
