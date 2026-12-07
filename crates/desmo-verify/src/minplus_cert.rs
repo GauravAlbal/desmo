@@ -130,6 +130,9 @@ pub fn verify_minplus_cert(
     if cert.graph_sha256 != fts.graph_sha256() {
         return Err("graph_sha256 mismatch".to_string());
     }
+    if cert.initial != fts.initial {
+        return Err("initial state mismatch".to_string());
+    }
     if cert.potentials.get(&cert.initial).copied().flatten() != Some(0) {
         return Err("potential at initial state must be Some(0)".to_string());
     }
@@ -186,6 +189,15 @@ pub fn verify_minplus_cert(
             }
             if cert.potentials.get(&cur).copied().flatten() != Some(expected_w) {
                 return Err("witness weight disagrees with Bellman potential at target".to_string());
+            }
+            for t in &cert.target_states {
+                if let Some(dt) = cert.potentials.get(t).copied().flatten() {
+                    if dt < expected_w {
+                        return Err(format!(
+                            "target `{t}` has cheaper potential {dt} < shortest_weight {expected_w}"
+                        ));
+                    }
+                }
             }
         }
     }

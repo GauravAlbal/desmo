@@ -236,6 +236,25 @@ fn explorer_completeness_cert_and_minplus_cert_reject_tampering() {
     mp_cert.shortest_path = vec!["finish_grinding".to_string(), "power_off".to_string()];
     mp_cert.shortest_weight = Some(7);
     assert!(verify_minplus_cert(&fts, &weights, &mp_cert).is_err());
+
+    // Tamper: multi-target suboptimality (valid path to target `t2` at cost 10 when `t1` costs 2).
+    let mt_fts = ik::quotient::FiniteTransitionSystem {
+        initial: "s0".to_string(),
+        states: ["s0", "t1", "t2"].into_iter().map(str::to_string).collect(),
+        terminals: ["t1", "t2"].into_iter().map(str::to_string).collect(),
+        transitions: BTreeMap::from([
+            (("s0".to_string(), "cheap".to_string()), "t1".to_string()),
+            (("s0".to_string(), "costly".to_string()), "t2".to_string()),
+        ]),
+    };
+    let mt_weights = BTreeMap::from([("cheap".to_string(), 2u64), ("costly".to_string(), 10u64)]);
+    let mt_targets = BTreeSet::from(["t1".to_string(), "t2".to_string()]);
+    let mut mt_cert =
+        ik::crash_minplus::shortest_path_with_cert(&mt_fts, &mt_weights, &mt_targets).unwrap();
+    assert_eq!(mt_cert.shortest_weight, Some(2));
+    mt_cert.shortest_path = vec!["costly".to_string()];
+    mt_cert.shortest_weight = Some(10);
+    assert!(verify_minplus_cert(&mt_fts, &mt_weights, &mt_cert).is_err());
 }
 
 #[test]
