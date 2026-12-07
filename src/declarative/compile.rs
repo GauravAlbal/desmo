@@ -425,6 +425,20 @@ impl CompiledMachine {
         }
     }
 
+    /// Declared command/action names on this machine in deterministic order.
+    pub fn command_names(&self) -> Vec<String> {
+        self.commands.keys().cloned().collect()
+    }
+
+    /// Declared state field names (`[fields]`/`[facts]`) on this machine in deterministic order.
+    pub fn field_names(&self) -> Vec<String> {
+        self.fact_types
+            .keys()
+            .filter(|k| !k.starts_with("__ik_once_"))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn select_command_outcomes(
         &self,
         name: &str,

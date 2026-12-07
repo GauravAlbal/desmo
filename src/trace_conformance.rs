@@ -193,3 +193,165 @@ fn mismatch_report(
         mismatch: Some(msg),
     }
 }
+
+fn trace_value_to_json(val: &desmo_trace::TraceValue) -> Value {
+    match val {
+        desmo_trace::TraceValue::Null => Value::Null,
+        desmo_trace::TraceValue::Bool(b) => Value::Bool(*b),
+        desmo_trace::TraceValue::Int(n) => json!(n),
+        desmo_trace::TraceValue::Number(raw) => {
+            serde_json::from_str::<Value>(raw).unwrap_or(Value::Null)
+        }
+        desmo_trace::TraceValue::Str(s) => Value::String(s.clone()),
+        desmo_trace::TraceValue::Array(items) => {
+            Value::Array(items.iter().map(trace_value_to_json).collect())
+        }
+        desmo_trace::TraceValue::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), trace_value_to_json(v));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn trace_usage() -> &'static str {
+    "usage: ik trace check <machine.ik.toml> --trace <file.json|jsonl> [--require-all-actions] [--require-all-fields] [--json]"
+}
+
+pub fn run_trace_cli(args: &[String]) -> i32 {
+    if args.is_empty() || args[0] != "check" {
+        eprintln!("{}", trace_usage());
+        return 2;
+    }
+
+    let mut machine_path: Option<String> = None;
+    let mut trace_path: Option<String> = None;
+    let mut require_all_actions = false;
+    let mut require_all_fields = false;
+    let mut json_out = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trace" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--trace requires a file path\n{}", trace_usage());
+                    return 2;
+                }
+                trace_path = Some(args[i].clone());
+            }
+            "--require-all-actions" => require_all_actions = true,
+            "--require-all-fields" => require_all_fields = true,
+            "--json" => json_out = true,
+            "--help" | "-h" => {
+                println!("{}", trace_usage());
+                return 0;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}\n{}", trace_usage());
+                return 2;
+            }
+            pos if machine_path.is_none() => machine_path = Some(pos.to_string()),
+            extra => {
+                eprintln!("unexpected argument: {extra}\n{}", trace_usage());
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(machine_path), Some(trace_path)) = (machine_path, trace_path) else {
+        eprintln!("machine path and --trace are required\n{}", trace_usage());
+        return 2;
+    };
+
+    let machine = match crate::declarative::compile::load_def(std::path::Path::new(&machine_path)) {
+        Ok(m) => m,
+        Err(errs) => {
+            eprintln!("failed to load machine `{machine_path}`: {}", errs.join("; "));
+            return 2;
+        }
+    };
+
+    let raw_trace = match std::fs::read_to_string(&trace_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read trace `{trace_path}`: {e}");
+            return 2;
+        }
+    };
+
+    let steps = match desmo_trace::parse_trace(&raw_trace) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to parse trace `{trace_path}`: {e}");
+            return 2;
+        }
+    };
+
+    let v1_steps: Vec<ObservedStepV1> = steps
+        .iter()
+        .map(|s| {
+            let mut args_map = serde_json::Map::new();
+            for (k, v) in &s.args {
+                args_map.insert(k.clone(), trace_value_to_json(v));
+            }
+            ObservedStepV1 {
+                command: s.command.clone(),
+                args: Value::Object(args_map),
+                expected_state: s.expected_state.clone(),
+                expected_committed: s.expected_committed,
+            }
+        })
+        .collect();
+
+    let conformance = check_trace_conformance(&machine, &v1_steps, None);
+    let coverage = desmo_trace::check_coverage(
+        &steps,
+        &desmo_trace::CoverageSpec {
+            required_actions: machine.command_names(),
+            required_fields: machine.field_names(),
+            require_all_actions,
+            require_all_fields,
+        },
+    );
+
+    let ok = conformance.conformed && coverage.ok;
+    if json_out {
+        let coverage_val: Value =
+            serde_json::from_str(&coverage.to_json_string()).unwrap_or(Value::Null);
+        println!(
+            "{}",
+            json!({
+                "ok": ok,
+                "conformance": conformance,
+                "coverage": coverage_val,
+            })
+        );
+    } else if ok {
+        println!(
+            "ok: {} steps conformed ({} actions seen)",
+            conformance.checked_steps,
+            coverage.seen_actions.len()
+        );
+    } else {
+        if let Some(msg) = &conformance.mismatch {
+            eprintln!("conformance mismatch: {msg}");
+        }
+        if !coverage.missing_actions.is_empty() {
+            eprintln!("missing actions: {}", coverage.missing_actions.join(", "));
+        }
+        for (idx, missing) in &coverage.missing_fields_by_step {
+            eprintln!("step {idx} missing fields: {}", missing.join(", "));
+        }
+    }
+
+    if ok {
+        0
+    } else {
+        1
+    }
+}

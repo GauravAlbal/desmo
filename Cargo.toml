@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/desmo-contract", "crates/desmo-verify"]
+members = [".", "crates/desmo-contract", "crates/desmo-trace", "crates/desmo-verify"]
 
 [package]
 name = "invariant-kernel"
@@ -30,6 +30,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
 desmo-contract = { path = "crates/desmo-contract" }
+desmo-trace = { path = "crates/desmo-trace" }
 desmo-verify = { path = "crates/desmo-verify" }
 itoa = "1"
 serde = { version = "1", features = ["derive"] }
