@@ -57,6 +57,7 @@ pub mod report;
 pub mod runtime;
 pub mod scenario;
 pub mod simulate;
+pub mod skill_cmd;
 pub mod smt;
 pub mod store;
 pub mod store_verify;
