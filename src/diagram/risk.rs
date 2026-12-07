@@ -311,6 +311,7 @@ fn walk_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
         }
         Expr::TextIn(pred) => walk_op(&pred.value, out),
+        Expr::Once(inner) => walk_expr(inner, out),
     }
 }
 

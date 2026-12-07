@@ -47,6 +47,7 @@ fn collect(node: &Expr, out: &mut Vec<Point>) {
             out.push(point("max_length", text.max.to_string(), Some(text.max.to_string()), None));
         }
         Expr::Exists(_) | Expr::NotExists(_) => {}
+        Expr::Once(inner) => collect(inner, out),
     }
 }
 

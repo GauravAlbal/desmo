@@ -471,6 +471,7 @@ fn walk_ints(expr: &Expr, out: &mut BTreeSet<i64>) {
         }
         Expr::Exists(_) | Expr::NotExists(_) => {}
         Expr::TextIn(_) => {}
+        Expr::Once(inner) => walk_ints(inner, out),
     }
 }
 

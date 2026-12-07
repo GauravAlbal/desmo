@@ -168,7 +168,7 @@ fn leaf_variants(leaf: &Expr) -> Vec<Variant> {
         Expr::Exists(name) => vec![relabel(leaf, Expr::NotExists(name.clone()))],
         Expr::NotExists(name) => vec![relabel(leaf, Expr::Exists(name.clone()))],
         Expr::TextIn(text) => text_in_variants(leaf, text),
-        Expr::And(_) | Expr::Or(_) => Vec::new(),
+        Expr::And(_) | Expr::Or(_) | Expr::Once(_) => Vec::new(),
     }
 }
 

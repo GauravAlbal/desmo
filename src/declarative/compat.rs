@@ -232,6 +232,7 @@ fn value_reads(expr: &Expr) -> BTreeSet<String> {
             .chain(operand_facts(&cmp.right))
             .collect(),
         Expr::TextIn(text) => operand_facts(&text.value),
+        Expr::Once(inner) => value_reads(inner),
         Expr::Exists(_) | Expr::NotExists(_) => BTreeSet::new(),
     }
 }

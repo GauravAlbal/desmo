@@ -98,6 +98,7 @@ fn expr_facts(node: &Expr, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
         }
         Expr::TextIn(text) => operand_facts(&text.value, out),
+        Expr::Once(inner) => expr_facts(inner, out),
     }
 }
 

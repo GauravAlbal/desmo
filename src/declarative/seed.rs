@@ -229,6 +229,7 @@ fn harvest_expr(
             }
         }
         Expr::Exists(_) | Expr::NotExists(_) => {}
+        Expr::Once(inner) => harvest_expr(inner, declared_args, arg_pools, fact_pools),
     }
 }
 

@@ -25,6 +25,7 @@ pub struct CompiledMachine {
     invariants: Vec<CompiledInvariant>,
     terminal_states: Vec<String>,
     fact_types: BTreeMap<String, FactInfo>,
+    once_latches: Vec<(String, Expr)>,
 }
 
 pub(crate) struct FactInfo {
@@ -121,14 +122,28 @@ pub fn compile(definition: Definition) -> Result<CompiledMachine, StaticErrors> 
             facts.insert(name.clone(), initial.clone());
         }
     }
-    let initial_state = state_value(&initial_name, &facts);
 
     let mut commands = BTreeMap::new();
     for (name, cmd) in &definition.commands {
         commands.insert(name.clone(), compile_command(name, cmd, &definition.facts)?);
     }
 
-    let invariants = compile_invariants(&definition)?;
+    let mut invariants = compile_invariants(&definition)?;
+    let mut once_latches: Vec<(String, Expr)> = Vec::new();
+    for inv in &mut invariants {
+        let mut map_once = |inner: &Expr| -> String {
+            if let Some((name, _)) = once_latches.iter().find(|(_, e)| e == inner) {
+                return name.clone();
+            }
+            let name = format!("__ik_once_{}", once_latches.len());
+            once_latches.push((name.clone(), inner.clone()));
+            name
+        };
+        if let Some(w) = inv.when.take() {
+            inv.when = Some(expr::lower_once(&w, &mut map_once));
+        }
+        inv.assert = expr::lower_once(&inv.assert, &mut map_once);
+    }
 
     let terminal_states = definition
         .states
@@ -137,7 +152,7 @@ pub fn compile(definition: Definition) -> Result<CompiledMachine, StaticErrors> 
         .map(|(name, _)| name.clone())
         .collect();
 
-    let fact_types = definition
+    let mut fact_types: BTreeMap<String, FactInfo> = definition
         .facts
         .iter()
         .map(|(name, f)| {
@@ -151,6 +166,25 @@ pub fn compile(definition: Definition) -> Result<CompiledMachine, StaticErrors> 
         })
         .collect();
 
+    for (ghost_name, inner) in &once_latches {
+        fact_types.insert(
+            ghost_name.clone(),
+            FactInfo {
+                ty: "bool".to_string(),
+                policy: "replace".to_string(),
+            },
+        );
+        let init_ctx = expr::EvalCtx {
+            facts: &facts,
+            args: &BTreeMap::new(),
+            state: &initial_name,
+            effect: None,
+        };
+        let held = expr::eval(inner, &init_ctx).unwrap_or(false);
+        facts.insert(ghost_name.clone(), Value::Bool(held));
+    }
+    let initial_state = state_value(&initial_name, &facts);
+
     Ok(CompiledMachine {
         identity,
         definition,
@@ -159,6 +193,7 @@ pub fn compile(definition: Definition) -> Result<CompiledMachine, StaticErrors> 
         invariants,
         terminal_states,
         fact_types,
+        once_latches,
     })
 }
 
@@ -364,6 +399,30 @@ impl CompiledMachine {
     /// The validated definition this machine was compiled from.
     pub fn definition(&self) -> &Definition {
         &self.definition
+    }
+
+    fn update_once_latches(&self, facts: &mut BTreeMap<String, Value>, state: &str) {
+        if self.once_latches.is_empty() {
+            return;
+        }
+        let empty_args = BTreeMap::new();
+        for (ghost_name, inner) in &self.once_latches {
+            let already_true = facts
+                .get(ghost_name)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if already_true {
+                continue;
+            }
+            let ctx = expr::EvalCtx {
+                facts,
+                args: &empty_args,
+                state,
+                effect: None,
+            };
+            let held = expr::eval(inner, &ctx).unwrap_or(false);
+            facts.insert(ghost_name.clone(), Value::Bool(held));
+        }
     }
 
     pub(crate) fn select_command_outcomes(
@@ -587,6 +646,7 @@ impl Machine for CompiledMachine {
                 &mut new_facts,
             )?;
         }
+        self.update_once_latches(&mut new_facts, &outcome.to);
         #[cfg(feature = "test-support")]
         let skip = crate::law_mutant::is(crate::law_mutant::LawMutant::SkipInvariantValidation);
         #[cfg(not(feature = "test-support"))]
@@ -678,6 +738,7 @@ impl CompiledMachine {
                 &mut new_facts,
             )?;
         }
+        self.update_once_latches(&mut new_facts, &outcome.to);
         let invariants = self.check_invariants(&new_facts, &outcome.to);
         let terminal = self.terminal_states.iter().any(|s| s == &outcome.to);
         let effect = cmd.effect.as_ref().map(|effect| EffectIntentV1 {

@@ -142,6 +142,7 @@ fn collect_expr_strings(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::Exists(_) | Expr::NotExists(_) => {}
         Expr::TextIn(_) => {}
+        Expr::Once(inner) => collect_expr_strings(inner, out),
     }
 }
 
@@ -177,6 +178,9 @@ pub fn encode_expr(expr: &Expr, names: &Names) -> Result<Term, Unsupported> {
         Expr::NotExists(name) => Ok(exists_term(name, false)),
         Expr::TextIn(_) => Err(Unsupported::new(
             "text_in is outside the exact SMT fragment",
+        )),
+        Expr::Once(_) => Err(Unsupported::new(
+            "unlowered once(...) requires ghost-latch lowering before SMT encoding",
         )),
     }
 }
