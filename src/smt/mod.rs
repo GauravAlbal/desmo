@@ -16,6 +16,7 @@ mod query;
 mod replay;
 mod score;
 mod solve;
+pub mod vc_cache;
 
 pub use certificate::{
     check_invariant, check_invariant_replay, reject_wrong_invariants, InvariantCheck, QueryCheck,
@@ -42,8 +43,9 @@ pub use replay::{replay_command, replay_trace, state_object, CommandStep};
 pub use score::{run_feasibility_backend, run_smt_cli};
 pub use solve::{
     analyze_target, discover_solvers, eval_guard_with_solver, kernel_eval, parse_target, run_smt2,
-    ObligationReport, ProofStatus, SolverBin, SolverReply, Trust,
+    run_smt2_cached, ObligationReport, ProofStatus, SolverBin, SolverReply, Trust,
 };
+pub use vc_cache::{blake3_hash, blake3_hex, VcCache};
 
 use crate::declarative::expr::{CmpOp, Expr, Operand};
 
