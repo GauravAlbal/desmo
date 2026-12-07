@@ -77,6 +77,29 @@ pub struct Capability {
     pub nonce: String,
 }
 
+/// Unforgeable in-memory kernel capability.
+///
+/// Unlike wire [`Capability`] payloads, [`SealedCapability`] has private fields and
+/// intentionally does **not** implement `serde::Deserialize`. Serialized trace or
+/// transition receipts (`authority: "none"`) can never deserialize into this type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedCapability {
+    _seal: (),
+    inner: Capability,
+}
+
+impl SealedCapability {
+    /// Mint a [`SealedCapability`] inside the kernel authority boundary.
+    pub(crate) fn mint(inner: Capability) -> Self {
+        Self { _seal: (), inner }
+    }
+
+    /// Borrow the underlying `(generation, nonce)` pair for authorized execution.
+    pub fn capability(&self) -> &Capability {
+        &self.inner
+    }
+}
+
 /// Stable identity of a planned external effect.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

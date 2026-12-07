@@ -146,6 +146,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "desmo-contract"
+version = "0.7.1"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "desmo-verify"
+version = "0.7.1"
+dependencies = [
+ "desmo-contract",
+ "itoa",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -343,6 +364,8 @@ dependencies = [
 name = "invariant-kernel"
 version = "0.7.1"
 dependencies = [
+ "desmo-contract",
+ "desmo-verify",
  "hegeltest",
  "itoa",
  "proptest",

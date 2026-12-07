@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/desmo-contract", "crates/desmo-verify"]
+
 [package]
 name = "invariant-kernel"
 version = "0.7.1"
@@ -26,6 +29,8 @@ test-support = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
+desmo-contract = { path = "crates/desmo-contract" }
+desmo-verify = { path = "crates/desmo-verify" }
 itoa = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }

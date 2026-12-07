@@ -9,6 +9,14 @@ always a SemVer major. See [docs/release-compatibility.md](docs/release-compatib
 
 ## [Unreleased]
 
+### Added
+
+- Ported the authenticated checkpoint verification seam (`ik::checkpoint`, `Store::commitment_tip`, and `Store::verify_from_checkpoint`) onto the 0.5 store schema, maintaining atomic `checkpoint_commitments` across create, command, transaction, effect-record, and replay paths.
+
+### Fixed
+
+- Preserved `Store: Send` when `test-support` is enabled by requiring `CrashHook` closures to be `Send`.
+
 ## [0.7.1] - 2026-11-27
 
 ### Added

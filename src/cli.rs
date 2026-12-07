@@ -189,6 +189,12 @@ const SUBCOMMANDS: &[Subcommand] = &[
     },
     Subcommand {
         group: "Advanced & Adapters",
+        name: "quotient",
+        usage: "       ik quotient check --concrete <graph.json> --abstract <graph.json> --spec <quotient.json> [--out <verdict.json>]",
+        run: crate::quotient_cli::run,
+    },
+    Subcommand {
+        group: "Advanced & Adapters",
         name: "analysis",
         usage: "       ik analysis describe|run|validate-result|conformance ...",
         run: crate::analysis::run_cli,

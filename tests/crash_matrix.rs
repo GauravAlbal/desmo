@@ -934,19 +934,26 @@ fn injected_hook_fires_exactly_once_in_process() {
         true
     });
     let mut store = Store::open_with_crash_hook(&path, hook).expect("open with hook");
-    let projection = store.show(&agg).expect("show");
-    let out = store
-        .command(
-            machine.as_ref(),
-            &CommandRequest {
-                aggregate_id: agg.clone(),
-                machine: identity.clone(),
-                capability: projection.capability.clone(),
-                command: submit(),
-                observation: None,
-            },
-        )
-        .expect("the command commits with a non-aborting hook");
+    let capability = store.show(&agg).expect("show").capability;
+    // Test support must preserve Store's Send contract, including an armed hook.
+    let (out, store) = std::thread::spawn(move || {
+        let machine = va();
+        let out = store
+            .command(
+                machine.as_ref(),
+                &CommandRequest {
+                    aggregate_id: agg,
+                    machine: identity,
+                    capability,
+                    command: submit(),
+                    observation: None,
+                },
+            )
+            .expect("the command commits with a non-aborting hook on the worker");
+        (out, store)
+    })
+    .join()
+    .expect("the store and its hook return from the worker");
     assert!(out.mutation);
     assert_eq!(
         fired.lock().expect("lock").as_slice(),

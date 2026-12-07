@@ -20,8 +20,10 @@
 pub mod analysis;
 pub mod canonical;
 pub mod census;
+pub mod checkpoint;
 pub mod cli;
 pub mod codegen;
+pub mod crash_minplus;
 pub mod declarative;
 pub mod diagram;
 pub mod diagnostic;
@@ -48,6 +50,8 @@ pub mod operation;
 pub mod operations;
 pub mod protocol;
 pub mod quickstart;
+pub mod quotient;
+pub mod quotient_cli;
 pub mod regression;
 pub mod report;
 pub mod runtime;
@@ -56,9 +60,14 @@ pub mod simulate;
 pub mod smt;
 pub mod store;
 pub mod store_verify;
+pub mod trace_conformance;
 
 pub mod prelude {
     pub use crate::canonical::{canonical_json, digest_json, sha256_hex};
+    pub use crate::checkpoint::{
+        canonical_unsigned_checkpoint, commitment_for, journal_leaf, pair_leaf, receipt_leaf,
+        CheckpointCommitment, CheckpointEnvelope, CheckpointWitness, CommitmentTip, MmrState,
+    };
     pub use crate::diagnostic::{Diagnostic, DiagnosticCode};
     pub use crate::effect::{EffectIntentV1, EffectOutcomeV1, EffectStatus};
     pub use crate::external::{ExternalMachine, ReducerIdentity, WorkerSpec};
