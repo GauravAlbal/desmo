@@ -23,6 +23,7 @@ pub mod census;
 pub mod checkpoint;
 pub mod cli;
 pub mod codegen;
+pub mod crash_minplus;
 pub mod declarative;
 pub mod diagram;
 pub mod diagnostic;
@@ -49,6 +50,8 @@ pub mod operation;
 pub mod operations;
 pub mod protocol;
 pub mod quickstart;
+pub mod quotient;
+pub mod quotient_cli;
 pub mod regression;
 pub mod report;
 pub mod runtime;
@@ -57,6 +60,7 @@ pub mod simulate;
 pub mod smt;
 pub mod store;
 pub mod store_verify;
+pub mod trace_conformance;
 
 pub mod prelude {
     pub use crate::canonical::{canonical_json, digest_json, sha256_hex};
