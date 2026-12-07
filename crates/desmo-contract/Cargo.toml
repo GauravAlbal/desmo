@@ -1,0 +1,12 @@
+[package]
+name = "desmo-contract"
+version = "0.7.1"
+edition = "2021"
+description = "Pure wire schemas, canonical JSON, and SHA-256 digests for Desmo verification"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+itoa = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

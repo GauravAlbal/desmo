@@ -116,13 +116,15 @@ fn known_solutions_agree() {
                         case.id,
                         report.detail
                     );
-                    assert_ne!(
-                        report.trust,
-                        Trust::SolverAsserted,
-                        "{} stayed solver-asserted: {}",
-                        case.id,
-                        report.detail
-                    );
+                    if cvc5.is_some() {
+                        assert_ne!(
+                            report.trust,
+                            Trust::SolverAsserted,
+                            "{} stayed solver-asserted: {}",
+                            case.id,
+                            report.detail
+                        );
+                    }
                 }
             }
         }

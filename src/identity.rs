@@ -90,7 +90,6 @@ pub struct SealedCapability {
 
 impl SealedCapability {
     /// Mint a [`SealedCapability`] inside the kernel authority boundary.
-    #[allow(dead_code, reason = "kernel authority constructor for runtime/store callers")]
     pub(crate) fn mint(inner: Capability) -> Self {
         Self { _seal: (), inner }
     }

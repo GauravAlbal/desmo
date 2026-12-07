@@ -2628,6 +2628,7 @@ fn commit_step_plan(
         &snapshot.aggregate_id,
         plan.event.generation,
     );
+    debug_assert_eq!(plan.sealed_capability.capability().generation, snapshot.generation);
     persist_plan(
         &tx,
         &snapshot.aggregate_id,

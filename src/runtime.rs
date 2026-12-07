@@ -234,6 +234,8 @@ pub struct CommitPlan {
     pub state: Value,
     /// Canonical bytes reused by state digesting and projection persistence.
     pub canonical_state: String,
+    /// Unforgeable in-memory capability minted after authority verification.
+    pub sealed_capability: crate::identity::SealedCapability,
 }
 
 /// Genesis event plus its sole full-state projection representation.
@@ -753,6 +755,10 @@ fn commit_plan(
         effect_after,
         state: new_state,
         canonical_state,
+        sealed_capability: crate::identity::SealedCapability::mint(Capability {
+            generation: snapshot.generation,
+            nonce: snapshot.nonce.clone(),
+        }),
     })
 }
 

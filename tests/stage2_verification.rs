@@ -1,8 +1,14 @@
-use ik::crash_minplus::{shortest_failing_crash_trace, CrashEdge, RecoveryLaw};
+use ik::crash_minplus::{
+    shortest_failing_crash_trace, shortest_path_on_runtime_graph, verify_minplus_cert, CrashEdge,
+    RecoveryLaw,
+};
 use ik::declarative::compile::compile;
+use ik::declarative::explore::{explore_graph, Bounds, CaseCorpus};
 use ik::declarative::region::parse_source;
 use ik::quotient::{
-    synthesize_coarsest_bisimulation, verify_por_independence, FiniteTransitionSystem,
+    certify_exploration, explore_with_certified_quotient, fts_from_runtime_graph,
+    synthesize_coarsest_bisimulation, verify_reachability_cert, OutcomeFilter, PaigeTarjanError,
+    ReductionKind,
 };
 use ik::trace_conformance::{check_trace_conformance, ObservedStepV1};
 use serde_json::json;
@@ -40,74 +46,101 @@ from = ["normal", "eco"]
 to = "eco"
 "#;
 
-#[test]
-fn cegar_synthesizes_coarsest_bisimulation_and_catches_asymmetric_mutation() {
-    let src = parse_source(PARALLEL_MACHINE).expect("valid schema-2");
-    let mut concrete = FiniteTransitionSystem::from_definition(&src.definition).expect("fts");
+const OTHER_MACHINE: &str = r#"
+schema_version = 1
+machine_id = "other"
+machine_version = 1
+[states.idle]
+initial = true
+[states.done]
+terminal = true
+[commands.finish]
+from = ["idle"]
+to = "done"
+"#;
 
-    // 6 concrete states (`normal`/`eco` x `grinding`/`brewing`/`off`), but `mode` is
-    // bisimilarly redundant -> CEGAR should collapse 6 concrete states into 3 quotient states.
-    let synth = synthesize_coarsest_bisimulation(&concrete, "spec1", "graph1", None)
-        .expect("CEGAR must converge");
+#[test]
+fn paige_tarjan_synthesizes_quotient_enforces_budget_and_separates_mutations() {
+    let src = parse_source(PARALLEL_MACHINE).expect("valid schema-2");
+    let compiled = compile(src.definition).expect("compile");
+    let (_exp, graph) = explore_graph(
+        &compiled,
+        &CaseCorpus::new(),
+        Bounds {
+            max_nodes: 64,
+            max_depth: 16,
+        },
+    );
+    let mut concrete =
+        fts_from_runtime_graph(&graph, OutcomeFilter::CommittedOnly).expect("concrete fts");
+
+    let synth = synthesize_coarsest_bisimulation(&concrete, "spec1", 10_000)
+        .expect("Paige-Tarjan must converge");
     assert!(synth.admission.verdict().preserved);
     assert_eq!(synth.abstract_sys.states.len(), 3);
-    assert!(synth.cegar_rounds >= 2);
 
-    // Deliberate mutation: break symmetry on `eco__grinding` by adding an extra `abort` edge.
+    // BudgetExceeded must fail closed with typed refusal.
+    let err = synthesize_coarsest_bisimulation(&concrete, "spec1", 1)
+        .expect_err("tiny budget must fail");
+    assert!(matches!(err, PaigeTarjanError::BudgetExceeded { .. }));
+
+    // Differential check: reduced exploration gated by QuotientAdmission matches full BFS terminals.
+    let (full_exp, _full_graph, admitted) = explore_with_certified_quotient(
+        &compiled,
+        &CaseCorpus::new(),
+        Bounds {
+            max_nodes: 64,
+            max_depth: 16,
+        },
+        &synth.admission,
+        ReductionKind::R1PerScheduleReachability,
+    )
+    .expect("certified reduced exploration");
+    assert_eq!(admitted.quotient_states, 3);
+    assert_eq!(
+        full_exp.coverage.reached_terminal_states.len(),
+        synth.abstract_sys.terminals.len()
+    );
+
+    // Deliberate mutation: break symmetry on `eco__grinding` -> must separate blocks.
+    let eco_grinding_id = graph
+        .nodes
+        .iter()
+        .find(|n| n.label == "eco__grinding")
+        .map(|n| n.id.clone())
+        .unwrap();
+    let normal_grinding_id = graph
+        .nodes
+        .iter()
+        .find(|n| n.label == "normal__grinding")
+        .map(|n| n.id.clone())
+        .unwrap();
     concrete.states.insert("aborted".to_string());
     concrete
         .transitions
-        .insert(("eco__grinding".to_string(), "abort".to_string()), "aborted".to_string());
-
-    let mutated = synthesize_coarsest_bisimulation(&concrete, "spec2", "graph2", None)
-        .expect("CEGAR must separate asymmetric state");
-    assert!(mutated.admission.verdict().preserved);
+        .insert((eco_grinding_id.clone(), "abort".to_string()), "aborted".to_string());
+    let mutated = synthesize_coarsest_bisimulation(&concrete, "spec2", 10_000)
+        .expect("Paige-Tarjan separates asymmetric mutation");
     assert_ne!(
-        mutated.state_map["eco__grinding"], mutated.state_map["normal__grinding"],
-        "CEGAR must split eco__grinding from normal__grinding after asymmetric mutation"
+        mutated.state_map[&eco_grinding_id],
+        mutated.state_map[&normal_grinding_id]
     );
 }
 
 #[test]
-fn por_certifies_orthogonal_diamond_and_refutes_conflicting_mutation() {
-    // Orthogonal 2x2 grid: `inc_a` changes A, `inc_b` changes B.
-    let states: BTreeSet<String> = ["00", "10", "01", "11"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let mut tx = BTreeMap::new();
-    tx.insert(("00".to_string(), "inc_a".to_string()), "10".to_string());
-    tx.insert(("01".to_string(), "inc_a".to_string()), "11".to_string());
-    tx.insert(("00".to_string(), "inc_b".to_string()), "01".to_string());
-    tx.insert(("10".to_string(), "inc_b".to_string()), "11".to_string());
-
-    let mut fts = FiniteTransitionSystem {
-        initial: "00".to_string(),
-        states,
-        terminals: BTreeSet::from(["11".to_string()]),
-        transitions: tx,
-    };
-
-    let pairs = vec![("inc_a".to_string(), "inc_b".to_string())];
-    let admission = verify_por_independence(&fts, &pairs).expect("diamond must hold");
-    assert!(admission.certificate().independent);
-    assert_eq!(admission.certificate().checked_diamonds, 1);
-    assert_eq!(admission.ample_events(&fts, "00").len(), 1);
-
-    // Deliberate mutation: `inc_b` from `10` goes to `01` instead of `11`, breaking diamond.
-    fts.transitions
-        .insert(("10".to_string(), "inc_b".to_string()), "01".to_string());
-    let err = verify_por_independence(&fts, &pairs).expect_err("broken diamond must be refuted");
-    assert!(!err.certificate.independent);
-    assert_eq!(err.certificate.obstructions[0].state, "00");
-}
-
-#[test]
-fn runtime_trace_conformance_verifies_valid_run_and_catches_tampered_step() {
+fn runtime_trace_conformance_verifies_commuting_run_and_rejects_wrong_admission_or_step() {
     let src = parse_source(PARALLEL_MACHINE).expect("valid schema-2");
-    let fts = FiniteTransitionSystem::from_definition(&src.definition).expect("fts");
-    let synth = synthesize_coarsest_bisimulation(&fts, "spec1", "graph1", None).expect("cegar");
     let compiled = compile(src.definition).expect("compile");
+    let (_exp, graph) = explore_graph(
+        &compiled,
+        &CaseCorpus::new(),
+        Bounds {
+            max_nodes: 64,
+            max_depth: 16,
+        },
+    );
+    let fts = fts_from_runtime_graph(&graph, OutcomeFilter::CommittedOnly).expect("fts");
+    let synth = synthesize_coarsest_bisimulation(&fts, "spec1", 10_000).expect("synth");
 
     let valid_trace = vec![
         ObservedStepV1 {
@@ -127,7 +160,28 @@ fn runtime_trace_conformance_verifies_valid_run_and_catches_tampered_step() {
     assert!(ok_report.conformed, "unexpected mismatch: {:?}", ok_report.mismatch);
     assert_eq!(ok_report.checked_steps, 2);
 
-    // Deliberate mutation: claim `power_off` from terminal `normal__off` commits.
+    // Negative test (a): cross-machine QuotientAdmission must be rejected!
+    let other_src = parse_source(OTHER_MACHINE).expect("other");
+    let other_compiled = compile(other_src.definition).expect("compile other");
+    let (_oexp, ograph) = explore_graph(
+        &other_compiled,
+        &CaseCorpus::new(),
+        Bounds {
+            max_nodes: 32,
+            max_depth: 8,
+        },
+    );
+    let ofts = fts_from_runtime_graph(&ograph, OutcomeFilter::CommittedOnly).expect("ofts");
+    let other_synth = synthesize_coarsest_bisimulation(&ofts, "other", 10_000).expect("osynth");
+    let cross_report = check_trace_conformance(&compiled, &valid_trace, Some(&other_synth.admission));
+    assert!(!cross_report.conformed);
+    assert!(cross_report
+        .mismatch
+        .as_deref()
+        .unwrap_or("")
+        .contains("does not match machine graph"));
+
+    // Negative test (b): tampered step must be rejected.
     let mut bad_trace = valid_trace;
     bad_trace.push(ObservedStepV1 {
         command: "power_off".to_string(),
@@ -137,15 +191,55 @@ fn runtime_trace_conformance_verifies_valid_run_and_catches_tampered_step() {
     });
     let fail_report = check_trace_conformance(&compiled, &bad_trace, Some(&synth.admission));
     assert!(!fail_report.conformed);
-    assert!(fail_report
-        .mismatch
-        .as_deref()
-        .unwrap_or("")
-        .contains("step 2"));
+    assert!(fail_report.mismatch.as_deref().unwrap_or("").contains("step 2"));
 }
 
 #[test]
-fn minplus_finds_shortest_crash_interleaving_and_returns_none_when_safe() {
+fn explorer_completeness_cert_and_minplus_cert_reject_tampering() {
+    let src = parse_source(PARALLEL_MACHINE).expect("valid schema-2");
+    let compiled = compile(src.definition).expect("compile");
+    let (_exp, graph) = explore_graph(
+        &compiled,
+        &CaseCorpus::new(),
+        Bounds {
+            max_nodes: 64,
+            max_depth: 16,
+        },
+    );
+    let fts = fts_from_runtime_graph(&graph, OutcomeFilter::CommittedOnly).expect("fts");
+
+    let mut cert = certify_exploration(&graph, &fts.states).expect("valid reachability cert");
+    assert!(verify_reachability_cert(&fts, &cert).is_ok());
+
+    // Tamper: drop 1 state from certified_states -> must be rejected.
+    let dropped = cert.certified_states.iter().next().cloned().unwrap();
+    cert.certified_states.remove(&dropped);
+    assert!(verify_reachability_cert(&fts, &cert).is_err());
+
+    // Certified min-plus shortest path on real RuntimeGraph.
+    let weights = BTreeMap::from([
+        ("finish_grinding".to_string(), 2u64),
+        ("power_off".to_string(), 5u64),
+        ("sync_mode".to_string(), 1u64),
+    ]);
+    let targets: BTreeSet<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.label.ends_with("__off"))
+        .map(|n| n.id.clone())
+        .collect();
+    let mut mp_cert = shortest_path_on_runtime_graph(&graph, &weights, &targets).expect("minplus");
+    assert_eq!(mp_cert.shortest_weight, Some(5));
+    assert!(verify_minplus_cert(&fts, &weights, &mp_cert).is_ok());
+
+    // Tamper: suboptimal witness (weight 7 via finish_grinding + power_off) -> must be rejected.
+    mp_cert.shortest_path = vec!["finish_grinding".to_string(), "power_off".to_string()];
+    mp_cert.shortest_weight = Some(7);
+    assert!(verify_minplus_cert(&fts, &weights, &mp_cert).is_err());
+}
+
+#[test]
+fn minplus_finds_shortest_crash_interleaving_and_fails_closed_on_overflow() {
     let safe_edges = vec![
         CrashEdge {
             from: "init".to_string(),
@@ -162,9 +256,8 @@ fn minplus_finds_shortest_crash_interleaving_and_returns_none_when_safe() {
             violates: None,
         },
     ];
-    assert_eq!(shortest_failing_crash_trace("init", &safe_edges), None);
+    assert_eq!(shortest_failing_crash_trace("init", &safe_edges).unwrap(), None);
 
-    // Add two S1 violations: weight 10 via slow path, weight 3 via fast crash path.
     let mut buggy_edges = safe_edges;
     buggy_edges.push(CrashEdge {
         from: "init".to_string(),
@@ -188,11 +281,32 @@ fn minplus_finds_shortest_crash_interleaving_and_returns_none_when_safe() {
         violates: Some(RecoveryLaw::S1StaleCapabilityFenced),
     });
 
-    let cex = shortest_failing_crash_trace("init", &buggy_edges).expect("must find S1 cex");
+    let cex = shortest_failing_crash_trace("init", &buggy_edges)
+        .unwrap()
+        .expect("must find S1 cex");
     assert_eq!(cex.violated_law, RecoveryLaw::S1StaleCapabilityFenced);
     assert_eq!(cex.total_weight, 3);
     assert_eq!(
         cex.steps,
         vec!["commit_gen1", "crash_restart", "stale_cap_gen0_commit"]
     );
+
+    // Overflow must fail closed instead of saturating.
+    let overflow_edges = vec![
+        CrashEdge {
+            from: "init".to_string(),
+            action: "huge".to_string(),
+            to: "mid".to_string(),
+            weight: u64::MAX,
+            violates: None,
+        },
+        CrashEdge {
+            from: "mid".to_string(),
+            action: "step".to_string(),
+            to: "corrupt".to_string(),
+            weight: 1,
+            violates: Some(RecoveryLaw::S1StaleCapabilityFenced),
+        },
+    ];
+    assert!(shortest_failing_crash_trace("init", &overflow_edges).is_err());
 }

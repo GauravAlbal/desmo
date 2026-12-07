@@ -1012,12 +1012,7 @@ fn try_verify_horn_model(
         None,
     )
     .ok()?;
-    let verified = if cvc5.is_some() {
-        check.dual_checked()
-    } else {
-        check.accepted()
-    };
-    if !verified {
+    if !check.dual_checked() {
         return None;
     }
     Some(ObligationReport {
@@ -1052,32 +1047,57 @@ fn extract_horn_invariant(raw: &str, names: &super::Names) -> Option<String> {
     if param_names.len() != targets.len() {
         return None;
     }
-    let map: BTreeMap<&str, &str> = param_names
-        .iter()
-        .map(String::as_str)
-        .zip(targets.iter().map(String::as_str))
+    let map: BTreeMap<String, String> = param_names
+        .into_iter()
+        .map(|p| unbar(&p).to_string())
+        .zip(targets)
         .collect();
-    Some(replace_smt_tokens(body, &map))
+    let shadowed = std::collections::BTreeSet::new();
+    Some(substitute_sexpr(body, &map, &shadowed))
+}
+
+fn unbar(s: &str) -> &str {
+    s.strip_prefix('|')
+        .and_then(|t| t.strip_suffix('|'))
+        .unwrap_or(s)
 }
 
 fn take_sexpr(s: &str) -> Option<(&str, &str)> {
-    let mut depth = 0usize;
-    let mut in_bar = false;
-    for (idx, ch) in s.char_indices() {
-        if ch == '|' {
-            in_bar = !in_bar;
-        } else if !in_bar {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((&s[..=idx], &s[idx + 1..]));
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('(') {
+        let mut depth = 0usize;
+        let mut in_bar = false;
+        for (idx, ch) in s.char_indices() {
+            if ch == '|' {
+                in_bar = !in_bar;
+            } else if !in_bar {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((&s[..=idx], &s[idx + 1..]));
+                    }
                 }
             }
         }
+        None
+    } else if s.starts_with('|') {
+        let end = s[1..].find('|')? + 2;
+        Some((&s[..end], &s[end..]))
+    } else {
+        let end = s
+            .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .unwrap_or(s.len());
+        if end == 0 {
+            None
+        } else {
+            Some((&s[..end], &s[end..]))
+        }
     }
-    None
 }
 
 fn parse_param_names(params_sexpr: &str) -> Option<Vec<String>> {
@@ -1087,40 +1107,146 @@ fn parse_param_names(params_sexpr: &str) -> Option<Vec<String>> {
     while !rest.is_empty() {
         let (pair, tail) = take_sexpr(rest)?;
         let pair_inner = pair.strip_prefix('(')?.strip_suffix(')')?.trim();
-        let name = pair_inner.split_whitespace().next()?;
+        let (name, _) = take_sexpr(pair_inner)?;
         out.push(name.to_string());
         rest = tail.trim_start();
     }
     Some(out)
 }
 
-fn replace_smt_tokens(body: &str, map: &BTreeMap<&str, &str>) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut tok = String::new();
-    let mut in_bar = false;
-    for ch in body.chars() {
-        if ch == '|' {
-            flush_tok(&mut tok, &mut out, map);
-            in_bar = !in_bar;
-            out.push(ch);
-        } else if in_bar || ch.is_whitespace() || ch == '(' || ch == ')' {
-            flush_tok(&mut tok, &mut out, map);
-            out.push(ch);
-        } else {
-            tok.push(ch);
+fn substitute_sexpr(
+    expr: &str,
+    map: &BTreeMap<String, String>,
+    shadowed: &std::collections::BTreeSet<String>,
+) -> String {
+    let trimmed = expr.trim();
+    if !trimmed.starts_with('(') {
+        let key = unbar(trimmed);
+        if !shadowed.contains(key) {
+            if let Some(repl) = map.get(key) {
+                return repl.clone();
+            }
+        }
+        return trimmed.to_string();
+    }
+
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut items = Vec::new();
+    let mut rest = inner.trim_start();
+    while !rest.is_empty() {
+        let Some((item, tail)) = take_sexpr(rest) else {
+            return trimmed.to_string();
+        };
+        items.push(item);
+        rest = tail.trim_start();
+    }
+    if items.is_empty() {
+        return "()".to_string();
+    }
+
+    match items[0] {
+        "let" if items.len() == 3 => substitute_let(items[1], items[2], map, shadowed),
+        "forall" | "exists" if items.len() == 3 => {
+            substitute_quantifier(items[0], items[1], items[2], map, shadowed)
+        }
+        _ => {
+            let mapped: Vec<String> = items
+                .into_iter()
+                .map(|it| substitute_sexpr(it, map, shadowed))
+                .collect();
+            format!("({})", mapped.join(" "))
         }
     }
-    flush_tok(&mut tok, &mut out, map);
-    out
 }
 
-fn flush_tok(tok: &mut String, out: &mut String, map: &BTreeMap<&str, &str>) {
-    if !tok.is_empty() {
-        if let Some(repl) = map.get(tok.as_str()) {
-            out.push_str(repl);
-        } else {
-            out.push_str(tok);
+fn substitute_let(
+    bindings_sexpr: &str,
+    body: &str,
+    map: &BTreeMap<String, String>,
+    shadowed: &std::collections::BTreeSet<String>,
+) -> String {
+    let Some(inner) = bindings_sexpr.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return format!("(let {bindings_sexpr} {body})");
+    };
+    let mut next_shadowed = shadowed.clone();
+    let mut new_bindings = Vec::new();
+    let mut rest = inner.trim_start();
+    while !rest.is_empty() {
+        let Some((pair, tail)) = take_sexpr(rest) else {
+            break;
+        };
+        if let Some(p_inner) = pair.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            if let Some((var, rhs_rest)) = take_sexpr(p_inner) {
+                let new_rhs = substitute_sexpr(rhs_rest.trim(), map, shadowed);
+                next_shadowed.insert(unbar(var).to_string());
+                new_bindings.push(format!("({var} {new_rhs})"));
+            }
         }
-        tok.clear();
+        rest = tail.trim_start();
+    }
+    let new_body = substitute_sexpr(body, map, &next_shadowed);
+    format!("(let ({}) {new_body})", new_bindings.join(" "))
+}
+
+fn substitute_quantifier(
+    head: &str,
+    binders_sexpr: &str,
+    body: &str,
+    map: &BTreeMap<String, String>,
+    shadowed: &std::collections::BTreeSet<String>,
+) -> String {
+    let mut next_shadowed = shadowed.clone();
+    if let Ok(names) = parse_param_names(binders_sexpr).ok_or(()) {
+        for v in names {
+            next_shadowed.insert(unbar(&v).to_string());
+        }
+    }
+    let new_body = substitute_sexpr(body, map, &next_shadowed);
+    format!("({head} {binders_sexpr} {new_body})")
+}
+
+#[cfg(test)]
+mod horn_tests {
+    use super::*;
+
+    fn test_names() -> super::super::Names {
+        super::super::Names {
+            states: vec!["idle".to_string()],
+            facts: BTreeMap::from([("n".to_string(), super::super::Sort::Int)]),
+            args: BTreeMap::new(),
+            strings: super::super::StringPart::new(std::iter::empty::<String>()),
+        }
+    }
+
+    #[test]
+    fn extracts_atomic_true_and_false_bodies() {
+        let names = test_names();
+        let raw = "(sat\n(define-fun Reach ((x!0 Int) (x!1 Int) (x!2 Bool)) Bool true)\n)";
+        assert_eq!(extract_horn_invariant(raw, &names).as_deref(), Some("true"));
+
+        let raw_false = "(sat\n(define-fun Reach ((x!0 Int) (x!1 Int) (x!2 Bool)) Bool false)\n)";
+        assert_eq!(
+            extract_horn_invariant(raw_false, &names).as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn handles_pipe_quoted_params_and_shadowing_binders() {
+        let names = test_names();
+        let raw = r#"
+        (
+          (define-fun Reach ((|x!0| Int) (|x!1| Int) (|x!2| Bool)) Bool
+            (and (= |x!0| 0)
+                 (let ((|x!1| 99)) (= |x!1| 99))
+                 (forall ((x!1 Int)) (>= x!1 0))
+                 (>= x!1 0)))
+        )
+        "#;
+        let inv = extract_horn_invariant(raw, &names).expect("extracted");
+        assert!(inv.contains("(= |st| 0)"));
+        assert!(inv.contains("(let ((|x!1| 99)) (= |x!1| 99))"));
+        assert!(inv.contains("(forall ((x!1 Int)) (>= x!1 0))"));
+        assert!(inv.contains("(>= |fv:n| 0)"));
     }
 }

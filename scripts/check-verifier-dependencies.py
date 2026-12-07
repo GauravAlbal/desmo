@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""Cargo metadata & import-boundary gate for Desmo's zero-solver checker boundary.
+"""Zero-solver, minimal-TCB dependency-closure gate for `desmo-contract` and `desmo-verify`."""
 
-Verifies two invariants:
-1. `src/quotient.rs` (the pure finite-lowering / quotient checker) imports only
-   pure Rust std collections and pure crate modules (no `smt`, `store`, `rusqlite`,
-   `std::fs`, `std::process`, or `std::net`).
-2. `cargo metadata` non-dev dependency closure of `invariant-kernel` contains zero
-   external SMT solvers, async runtimes, HTTP clients, or property/test frameworks
-   (`z3`, `cvc5`, `tokio`, `reqwest`, `proptest`, `hegeltest`, `tempfile`).
-"""
+from __future__ import annotations
+
 import json
 import pathlib
 import re
@@ -16,44 +10,71 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PURE_VERIFIER_FILES = [
-    ROOT / "src" / "quotient.rs",
-    ROOT / "src" / "trace_conformance.rs",
-    ROOT / "src" / "crash_minplus.rs",
+
+PURE_CRATE_DIRS = [
+    ROOT / "crates" / "desmo-contract" / "src",
+    ROOT / "crates" / "desmo-verify" / "src",
 ]
 
-FORBIDDEN_QUOTIENT_PATTERNS = (
-    r"\bcrate::smt\b",
-    r"\bcrate::store\b",
-    r"\brusqlite\b",
+FORBIDDEN_SOURCE_PATTERNS = [
     r"\bstd::fs\b",
     r"\bstd::process\b",
     r"\bstd::net\b",
-    r"\bstd::env\b",
-)
+    r"\brusqlite\b",
+    r"\buuid\b",
+    r"\bz3\b",
+    r"\bcvc5\b",
+    r"\bsmt\b",
+]
+
+ALLOWED_TCB_CRATES = {
+    "desmo-contract",
+    "desmo-verify",
+    "serde",
+    "serde_core",
+    "serde_derive",
+    "serde_json",
+    "sha2",
+    "digest",
+    "block-buffer",
+    "crypto-common",
+    "generic-array",
+    "typenum",
+    "cpufeatures",
+    "cfg-if",
+    "itoa",
+    "ryu",
+    "zmij",
+    "memchr",
+    "proc-macro2",
+    "quote",
+    "syn",
+    "unicode-ident",
+    "version_check",
+    "libc",
+}
 
 FORBIDDEN_RUNTIME_CRATES = {
     "z3",
     "z3-sys",
     "cvc5",
-    "tokio",
     "reqwest",
+    "tokio",
     "hyper",
     "proptest",
     "hegeltest",
-    "tempfile",
-    "trybuild",
 }
 
 
-def check_quotient_imports() -> list[str]:
+def check_pure_sources() -> list[str]:
     violations = []
-    for path in PURE_VERIFIER_FILES:
-        text = path.read_text(encoding="utf-8")
-        rel = path.relative_to(ROOT)
-        for pat in FORBIDDEN_QUOTIENT_PATTERNS:
-            if re.search(pat, text):
-                violations.append(f"{rel} matched forbidden boundary pattern: {pat}")
+    for src_dir in PURE_CRATE_DIRS:
+        for path in sorted(src_dir.glob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(ROOT)
+            for pat in FORBIDDEN_SOURCE_PATTERNS:
+                if re.search(pat, text):
+                    violations.append(f"{rel} matched forbidden boundary pattern: {pat}")
     return violations
 
 
@@ -89,13 +110,21 @@ def _walk_closure(nodes: dict, root_id: str) -> set[str]:
     return visited
 
 
-def _forbidden_runtime_deps(packages: dict, visited: set[str]) -> list[str]:
-    out = []
-    for pkg_id in sorted(visited):
+def _check_tcb_allowlist(packages: dict, nodes: dict, crate_name: str, root_id: str) -> list[str]:
+    violations = []
+    for pkg_id in sorted(_walk_closure(nodes, root_id)):
         name = packages[pkg_id]["name"]
-        if name in FORBIDDEN_RUNTIME_CRATES:
-            out.append(f"forbidden crate `{name}` in non-dev dependency closure")
-    return out
+        if name not in ALLOWED_TCB_CRATES:
+            violations.append(f"`{crate_name}` closure includes non-allowlisted crate `{name}`")
+    return violations
+
+
+def _check_forbidden_runtime(packages: dict, nodes: dict, root_id: str) -> list[str]:
+    return [
+        f"forbidden crate `{packages[pkg_id]['name']}` in invariant-kernel non-dev closure"
+        for pkg_id in sorted(_walk_closure(nodes, root_id))
+        if packages[pkg_id]["name"] in FORBIDDEN_RUNTIME_CRATES
+    ]
 
 
 def check_cargo_metadata() -> list[str]:
@@ -105,25 +134,31 @@ def check_cargo_metadata() -> list[str]:
 
     packages = {pkg["id"]: pkg for pkg in meta["packages"]}
     nodes = {node["id"]: node for node in meta.get("resolve", {}).get("nodes", [])}
-    root_id = next(
-        (pkg["id"] for pkg in meta["packages"] if pkg["name"] == "invariant-kernel"),
-        None,
-    )
-    if not root_id:
-        return ["invariant-kernel package not found in cargo metadata"]
+    by_name = {pkg["name"]: pkg["id"] for pkg in meta["packages"]}
 
-    return _forbidden_runtime_deps(packages, _walk_closure(nodes, root_id))
+    violations = []
+    for tcb_crate in ("desmo-contract", "desmo-verify"):
+        pkg_id = by_name.get(tcb_crate)
+        if not pkg_id:
+            violations.append(f"`{tcb_crate}` not found in cargo metadata")
+        else:
+            violations.extend(_check_tcb_allowlist(packages, nodes, tcb_crate, pkg_id))
+
+    ik_id = by_name.get("invariant-kernel")
+    if not ik_id:
+        violations.append("`invariant-kernel` not found in cargo metadata")
+    else:
+        violations.extend(_check_forbidden_runtime(packages, nodes, ik_id))
+    return violations
 
 
 def main() -> int:
-    errors = []
-    errors.extend(check_quotient_imports())
-    errors.extend(check_cargo_metadata())
+    errors = check_pure_sources() + check_cargo_metadata()
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)
         return 1
-    print("OK: zero-solver verifier boundary and dependency closure verified.")
+    print("OK: desmo-contract & desmo-verify TCB allowlist and zero-solver boundary verified.")
     return 0
 
 

@@ -1,26 +1,24 @@
-//! `ik quotient`: CLI wrapper for the pure finite-lowering / quotient verifier.
-//!
-//! Keeps all filesystem I/O outside `src/quotient.rs` so the core verifier
-//! remains pure, zero-FS, and `wasm32`-ready.
+//! `ik quotient`: CLI wrapper for the pure finite-lowering / quotient verifier
+//! and integer-indexed Paige-Tarjan bisimulation synthesizer.
 
-use crate::canonical::canonical_json;
-use crate::quotient::{verify_quotient, FiniteTransitionSystem, OutcomeFilter, QuotientSpecV1};
-use serde_json::{to_value, Value};
+use crate::declarative::explore::{explore_graph, Bounds, CaseCorpus};
+use crate::declarative::load_def;
+use crate::declarative::profile::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES};
+use crate::quotient::{
+    canonical_json, fts_from_runtime_graph, synthesize_coarsest_bisimulation, verify_quotient,
+    FiniteTransitionSystem, OutcomeFilter, QuotientSpecV1, AUTHORITY_NONE, QUOTIENT_SCHEMA,
+};
+use serde_json::{json, to_value, Value};
 use std::fs;
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-usage: ik quotient check --concrete <graph.json> --abstract <graph.json> --spec <quotient.json> [--out <verdict.json>]
+usage:
+  ik quotient check --concrete <graph.json> --abstract <graph.json> --spec <quotient.json> [--out <verdict.json>]
+  ik quotient synthesize <machine.ik.toml> [--corpus <cases.json>] [--budget <N>] [--out <quotient.json>]
 ";
 
-struct CheckArgs {
-    concrete: PathBuf,
-    abstract_graph: PathBuf,
-    spec: PathBuf,
-    out: Option<PathBuf>,
-}
-
-/// CLI entry for `ik quotient`. Exit 0 if preserved, 1 if refuted, 2 on usage/I/O error.
+/// CLI entry for `ik quotient`. Exit 0 on success/preserved, 1 if refuted, 2 on usage/I/O error.
 pub fn run(args: &[String]) -> i32 {
     match dispatch(args) {
         Ok(code) => code,
@@ -37,55 +35,22 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         println!("{USAGE}");
         return Ok(0);
     }
-    let parsed = parse_check_args(args)?;
-    let concrete_json = read_text(&parsed.concrete)?;
-    let abstract_json = read_text(&parsed.abstract_graph)?;
-    let spec_json = read_text(&parsed.spec)?;
-
-    let concrete_val: Value =
-        serde_json::from_str(&concrete_json).map_err(|e| format!("parse concrete: {e}"))?;
-    let abstract_val: Value =
-        serde_json::from_str(&abstract_json).map_err(|e| format!("parse abstract: {e}"))?;
-    let concrete =
-        FiniteTransitionSystem::from_graph_json(&concrete_val, OutcomeFilter::CommittedOnly)?;
-    let abstract_sys =
-        FiniteTransitionSystem::from_graph_json(&abstract_val, OutcomeFilter::CommittedOnly)?;
-    let spec: QuotientSpecV1 =
-        serde_json::from_str(&spec_json).map_err(|e| format!("parse spec: {e}"))?;
-
-    let (code, verdict) = match verify_quotient(&concrete, &abstract_sys, &spec) {
-        Ok(admission) => (0, admission.verdict().clone()),
-        Err(rejection) => (1, rejection.verdict),
-    };
-
-    let val = to_value(&verdict).map_err(|e| e.to_string())?;
-    let body = canonical_json(&val);
-    match parsed.out {
-        Some(path) => fs::write(&path, &body)
-            .map_err(|e| format!("write {}: {e}", path.display()))?,
-        None => println!("{body}"),
+    match args.first().map(String::as_str) {
+        Some("check") => run_check(&args[1..]),
+        Some("synthesize") => run_synthesize(&args[1..]),
+        _ => Err("subcommand `check` or `synthesize` is required".into()),
     }
-    Ok(code)
 }
 
-fn read_text(path: &PathBuf) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
-}
-
-fn parse_check_args(args: &[String]) -> Result<CheckArgs, String> {
-    if args.first().map(String::as_str) != Some("check") {
-        return Err("quotient subcommand `check` is required".into());
-    }
+fn run_check(args: &[String]) -> Result<i32, String> {
     let mut concrete = None;
     let mut abstract_graph = None;
     let mut spec = None;
     let mut out = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| format!("{flag} requires a path"))?;
+        let val = args.get(i + 1).ok_or_else(|| format!("{flag} requires a path"))?;
         match flag {
             "--concrete" => concrete = Some(PathBuf::from(val)),
             "--abstract" => abstract_graph = Some(PathBuf::from(val)),
@@ -95,10 +60,110 @@ fn parse_check_args(args: &[String]) -> Result<CheckArgs, String> {
         }
         i += 2;
     }
-    Ok(CheckArgs {
-        concrete: concrete.ok_or("--concrete <graph.json> is required")?,
-        abstract_graph: abstract_graph.ok_or("--abstract <graph.json> is required")?,
-        spec: spec.ok_or("--spec <quotient.json> is required")?,
-        out,
-    })
+
+    let concrete_val: Value =
+        serde_json::from_str(&read_text(&concrete.ok_or("--concrete <graph.json> is required")?)?)
+            .map_err(|e| format!("parse concrete: {e}"))?;
+    let abstract_val: Value = serde_json::from_str(&read_text(
+        &abstract_graph.ok_or("--abstract <graph.json> is required")?,
+    )?)
+    .map_err(|e| format!("parse abstract: {e}"))?;
+    let spec: QuotientSpecV1 =
+        serde_json::from_str(&read_text(&spec.ok_or("--spec <quotient.json> is required")?)?)
+            .map_err(|e| format!("parse spec: {e}"))?;
+
+    let concrete_fts =
+        FiniteTransitionSystem::from_graph_json(&concrete_val, OutcomeFilter::CommittedOnly)?;
+    let abstract_fts =
+        FiniteTransitionSystem::from_graph_json(&abstract_val, OutcomeFilter::CommittedOnly)?;
+
+    let (code, verdict) = match verify_quotient(&concrete_fts, &abstract_fts, &spec) {
+        Ok(admission) => (0, admission.verdict().clone()),
+        Err(rejection) => (1, rejection.verdict),
+    };
+
+    emit_json(out, &to_value(&verdict).map_err(|e| e.to_string())?)?;
+    Ok(code)
+}
+
+fn run_synthesize(args: &[String]) -> Result<i32, String> {
+    let mut machine_path = None;
+    let mut corpus_path = None;
+    let mut out = None;
+    let mut budget = 100_000usize;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--corpus" => {
+                corpus_path = Some(PathBuf::from(
+                    args.get(i + 1).ok_or("--corpus requires a path")?,
+                ));
+                i += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(
+                    args.get(i + 1).ok_or("--out requires a path")?,
+                ));
+                i += 2;
+            }
+            "--budget" => {
+                let raw = args.get(i + 1).ok_or("--budget requires a number")?;
+                budget = raw.parse().map_err(|_| format!("invalid budget `{raw}`"))?;
+                i += 2;
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag `{flag}`")),
+            path if machine_path.is_none() => {
+                machine_path = Some(PathBuf::from(path));
+                i += 1;
+            }
+            extra => return Err(format!("unexpected argument `{extra}`")),
+        }
+    }
+
+    let machine = load_def(&machine_path.ok_or("synthesize requires <machine.ik.toml>")?)
+        .map_err(|errors| errors.join("; "))?;
+    let corpus: CaseCorpus = match corpus_path {
+        Some(p) => serde_json::from_str(&read_text(&p)?).map_err(|e| format!("parse corpus: {e}"))?,
+        None => CaseCorpus::new(),
+    };
+    let bounds = Bounds {
+        max_nodes: DEFAULT_MAX_NODES,
+        max_depth: DEFAULT_MAX_DEPTH,
+    };
+    let (exploration, graph) = explore_graph(&machine, &corpus, bounds);
+    let fts = fts_from_runtime_graph(&graph, OutcomeFilter::CommittedOnly)?;
+    let synth = synthesize_coarsest_bisimulation(&fts, &exploration.spec_hash, budget)
+        .map_err(|e| format!("synthesize failed: {e:?}"))?;
+
+    let payload = json!({
+        "schema": QUOTIENT_SCHEMA,
+        "authority": AUTHORITY_NONE,
+        "concrete_spec_hash": exploration.spec_hash,
+        "concrete_states": fts.states.len(),
+        "quotient_states": synth.abstract_sys.states.len(),
+        "rounds": synth.rounds,
+        "spec": synth.admission.spec(),
+        "verdict": synth.admission.verdict(),
+        "abstract_system": synth.abstract_sys,
+    });
+    emit_json(out, &payload)?;
+    Ok(0)
+}
+
+fn read_text(path: &PathBuf) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+fn emit_json(out: Option<PathBuf>, value: &Value) -> Result<(), String> {
+    let body = canonical_json(value);
+    match out {
+        Some(path) => {
+            fs::write(&path, &body).map_err(|e| format!("write {}: {e}", path.display()))
+        }
+        None => {
+            println!("{body}");
+            Ok(())
+        }
+    }
 }
