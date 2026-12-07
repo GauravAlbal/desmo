@@ -800,6 +800,20 @@ fn horn_impossible(
         None
     };
     if z.reply == SolverReply::Sat {
+        if let Some(report) = try_verify_horn_model(
+            def,
+            id,
+            &target,
+            &query.names,
+            &z.raw,
+            z3,
+            cvc5,
+            z3_ms,
+            cvc5_ms,
+            &cvc5_ver,
+        ) {
+            return Ok(report);
+        }
         return Ok(ObligationReport {
             id: id.to_string(),
             status: ProofStatus::ProvenImpossible,
@@ -969,5 +983,144 @@ pub fn parse_target(id: &str) -> Option<Target> {
         ["state", name, "executable"] => Some(Target::State((*name).to_string())),
         ["terminal", name, "reachable"] => Some(Target::Terminal((*name).to_string())),
         _ => None,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors horn_impossible context without extra wrapper struct"
+)]
+fn try_verify_horn_model(
+    def: &Definition,
+    id: &str,
+    target: &Target,
+    names: &super::Names,
+    raw: &str,
+    z3: &SolverBin,
+    cvc5: Option<&SolverBin>,
+    z3_ms: u128,
+    cvc5_ms: Option<u128>,
+    cvc5_ver: &Option<String>,
+) -> Option<ObligationReport> {
+    let inv = extract_horn_invariant(raw, names)?;
+    let check = super::certificate::check_invariant_replay(
+        def,
+        &inv,
+        target,
+        Some(z3),
+        cvc5,
+        None,
+    )
+    .ok()?;
+    let verified = if cvc5.is_some() {
+        check.dual_checked()
+    } else {
+        check.accepted()
+    };
+    if !verified {
+        return None;
+    }
+    Some(ObligationReport {
+        id: id.to_string(),
+        status: ProofStatus::ProvenImpossible,
+        trust: Trust::CheckedInvariant,
+        detail: format!("horn invariant extracted and replayed; {}", check.summary()),
+        replay: None,
+        z3_ms: Some(z3_ms),
+        cvc5_ms,
+        z3: Some(z3.version.clone()),
+        cvc5: cvc5_ver.clone(),
+        scope: None,
+        reachable_digest: None,
+        invariant: Some(inv),
+    })
+}
+
+fn extract_horn_invariant(raw: &str, names: &super::Names) -> Option<String> {
+    let start = raw.find("(define-fun Reach")?;
+    let after = raw[start..].strip_prefix("(define-fun Reach")?.trim_start();
+    let (params_str, rest) = take_sexpr(after)?;
+    let param_names = parse_param_names(params_str)?;
+    let rest = rest.trim_start().strip_prefix("Bool")?.trim_start();
+    let (body, _) = take_sexpr(rest)?;
+
+    let mut targets = vec!["|st|".to_string()];
+    for name in names.facts.keys() {
+        targets.push(format!("|fv:{name}|"));
+        targets.push(format!("|fs:{name}|"));
+    }
+    if param_names.len() != targets.len() {
+        return None;
+    }
+    let map: BTreeMap<&str, &str> = param_names
+        .iter()
+        .map(String::as_str)
+        .zip(targets.iter().map(String::as_str))
+        .collect();
+    Some(replace_smt_tokens(body, &map))
+}
+
+fn take_sexpr(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut in_bar = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '|' {
+            in_bar = !in_bar;
+        } else if !in_bar {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((&s[..=idx], &s[idx + 1..]));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_param_names(params_sexpr: &str) -> Option<Vec<String>> {
+    let inner = params_sexpr.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let (pair, tail) = take_sexpr(rest)?;
+        let pair_inner = pair.strip_prefix('(')?.strip_suffix(')')?.trim();
+        let name = pair_inner.split_whitespace().next()?;
+        out.push(name.to_string());
+        rest = tail.trim_start();
+    }
+    Some(out)
+}
+
+fn replace_smt_tokens(body: &str, map: &BTreeMap<&str, &str>) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut tok = String::new();
+    let mut in_bar = false;
+    for ch in body.chars() {
+        if ch == '|' {
+            flush_tok(&mut tok, &mut out, map);
+            in_bar = !in_bar;
+            out.push(ch);
+        } else if in_bar || ch.is_whitespace() || ch == '(' || ch == ')' {
+            flush_tok(&mut tok, &mut out, map);
+            out.push(ch);
+        } else {
+            tok.push(ch);
+        }
+    }
+    flush_tok(&mut tok, &mut out, map);
+    out
+}
+
+fn flush_tok(tok: &mut String, out: &mut String, map: &BTreeMap<&str, &str>) {
+    if !tok.is_empty() {
+        if let Some(repl) = map.get(tok.as_str()) {
+            out.push_str(repl);
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
     }
 }
