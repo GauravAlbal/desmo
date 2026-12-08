@@ -201,6 +201,12 @@ const SUBCOMMANDS: &[Subcommand] = &[
     },
     Subcommand {
         group: "Advanced & Adapters",
+        name: "trace",
+        usage: "       ik trace check <machine.ik.toml> --trace <file.json|jsonl> [--require-all-actions] [--require-all-fields] [--json]",
+        run: crate::trace_conformance::run_trace_cli,
+    },
+    Subcommand {
+        group: "Advanced & Adapters",
         name: "analysis",
         usage: "       ik analysis describe|run|validate-result|conformance ...",
         run: crate::analysis::run_cli,

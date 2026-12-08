@@ -156,6 +156,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "desmo-trace"
+version = "0.7.1"
+
+[[package]]
 name = "desmo-verify"
 version = "0.7.1"
 dependencies = [
@@ -365,6 +369,7 @@ name = "invariant-kernel"
 version = "0.7.1"
 dependencies = [
  "desmo-contract",
+ "desmo-trace",
  "desmo-verify",
  "hegeltest",
  "itoa",
