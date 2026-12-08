@@ -9,9 +9,18 @@ always a SemVer major. See [docs/release-compatibility.md](docs/release-compatib
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
 ### Added
 
-- Ported the authenticated checkpoint verification seam (`ik::checkpoint`, `Store::commitment_tip`, and `Store::verify_from_checkpoint`) onto the 0.5 store schema, maintaining atomic `checkpoint_commitments` across create, command, transaction, effect-record, and replay paths.
+- **Zero-solver TCB workspace split & wasm32 verification (`desmo-contract`, `desmo-verify`):** Extracted pure wire schemas, canonical JSON, SHA-256 digests, and quotient/bisimulation/min-plus/explorer-certificate verifiers into standalone zero-solver crates enforced in CI via `scripts/check-verifier-dependencies.py` and `cargo check -p desmo-contract -p desmo-verify --target wasm32-unknown-unknown`.
+- **Clean-room quotient, Paige-Tarjan bisimulation, min-plus optimality, & explorer certificates (`ik quotient check`):** Added exact quotient simulation/bisimulation verification, min-plus DP certificate checks (enforcing initial-state match and multi-target optimality), and bounded explorer certificate verification.
+- **Zero-dependency trace coverage adapter (`crates/desmo-trace` & `ik trace check`):** Added standalone `desmo-trace` crate and `ik trace check <machine.ik.toml> --trace <file> [--require-all-actions] [--require-all-fields] [--json]` enforcing per-step action and field coverage gates.
+- **Embedded agent skill CLI (`ik skill`):** Added `ik skill list`, `ik skill show`, and `ik skill install` backed by the embedded Desmo skill bundle.
+- **Past-time `once(...)` predicates & joins:** Added `once(...)` expression AST, parser, evaluator, and monotonic ghost-latch lowering (`__ik_once_*`) across invariants and commands.
+- **Bounded CTI reachability triage (`ik smt --triage-depth <k>`):** Added depth-bounded CTI reachability triage classifying reachable bugs (with concrete kernel-replayed trace) vs. unreachable pre-state CTIs within depth `k`, plus multi-step BMC transition formula fix.
+- **Content-addressed BLAKE3 SMT VC cache (`IK_VC_CACHE_DIR`):** Added pure-Rust zero-new-dep BLAKE3 hashing and persistent `VcCache` for `sat`/`unsat` SMT queries.
+- **Authenticated checkpoint seam & Horn invariant replay:** Ported `ik::checkpoint` (`Store::commitment_tip`, `Store::verify_from_checkpoint`) across create, command, transaction, effect-record, and replay paths, and added Horn invariant extraction and replay in `horn_impossible`.
 
 ### Fixed
 

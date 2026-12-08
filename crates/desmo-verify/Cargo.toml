@@ -1,6 +1,6 @@
 [package]
 name = "desmo-verify"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 description = "Zero-solver, zero-FS, wasm32-ready formal verification kernel for Desmo"
 license = "MIT OR Apache-2.0"

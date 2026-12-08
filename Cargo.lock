@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "desmo-contract"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "itoa",
  "serde",
@@ -157,11 +157,11 @@ dependencies = [
 
 [[package]]
 name = "desmo-trace"
-version = "0.7.1"
+version = "0.8.0"
 
 [[package]]
 name = "desmo-verify"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "desmo-contract",
  "itoa",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "invariant-kernel"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "desmo-contract",
  "desmo-trace",
