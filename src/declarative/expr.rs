@@ -30,6 +30,7 @@ pub enum Expr {
     Exists(String),
     NotExists(String),
     TextIn(TextIn),
+    Once(Box<Expr>),
 }
 
 /// `text_in(VALUE, SET, MIN, MAX)`: VALUE is a `$arg` or string fact.
@@ -111,6 +112,7 @@ pub fn uses_effect_operands(expr: &Expr) -> bool {
         Expr::Or(parts) | Expr::And(parts) => parts.iter().any(uses_effect_operands),
         Expr::Cmp(cmp) => operand_uses_effect(&cmp.left) || operand_uses_effect(&cmp.right),
         Expr::TextIn(pred) => operand_uses_effect(&pred.value),
+        Expr::Once(inner) => uses_effect_operands(inner),
         Expr::Exists(_) | Expr::NotExists(_) => false,
     }
 }
@@ -166,6 +168,63 @@ pub fn eval(expr: &Expr, ctx: &EvalCtx) -> Result<bool, String> {
         Expr::Exists(name) => Ok(ctx.facts.contains_key(name)),
         Expr::NotExists(name) => Ok(!ctx.facts.contains_key(name)),
         Expr::TextIn(pred) => eval_text_in(pred, ctx),
+        Expr::Once(_) => Err(
+            "once(...) requires trace history or compiled ghost-latch lowering".to_string(),
+        ),
+    }
+}
+
+/// Evaluate an expression at the end of a non-empty trace history, supporting
+/// past-time `once(...)` predicates and joins (`once(A) && once(B)`).
+pub fn eval_past_time(expr: &Expr, history: &[EvalCtx<'_>]) -> Result<bool, String> {
+    let Some(last) = history.last() else {
+        return Err("cannot evaluate past-time expression on empty trace".to_string());
+    };
+    match expr {
+        Expr::Or(parts) => {
+            for part in parts {
+                if eval_past_time(part, history)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::And(parts) => {
+            for part in parts {
+                if !eval_past_time(part, history)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Expr::Once(inner) => {
+            for i in 0..history.len() {
+                if eval_past_time(inner, &history[..=i])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => eval(expr, last),
+    }
+}
+
+/// Lower every `Expr::Once(inner)` in `expr` using `map_fn`, which returns the
+/// synthetic boolean ghost fact name for `inner`.
+pub fn lower_once(expr: &Expr, map_fn: &mut impl FnMut(&Expr) -> String) -> Expr {
+    match expr {
+        Expr::Or(parts) => Expr::Or(parts.iter().map(|p| lower_once(p, map_fn)).collect()),
+        Expr::And(parts) => Expr::And(parts.iter().map(|p| lower_once(p, map_fn)).collect()),
+        Expr::Once(inner) => {
+            let lowered_inner = lower_once(inner, map_fn);
+            let ghost_fact = map_fn(&lowered_inner);
+            Expr::Cmp(Cmp {
+                left: Operand::Fact(ghost_fact),
+                op: CmpOp::Eq,
+                right: Operand::Literal(Value::Bool(true)),
+            })
+        }
+        other => other.clone(),
     }
 }
 
@@ -303,7 +362,7 @@ pub fn eval_partial(
         }
         Expr::Exists(name) => facts.contains_key(name).then_some(true),
         Expr::NotExists(name) => facts.contains_key(name).then_some(false),
-        Expr::TextIn(_) => None,
+        Expr::TextIn(_) | Expr::Once(_) => None,
     }
 }
 
@@ -409,7 +468,7 @@ fn eval_known(
         Expr::Cmp(cmp) => eval_cmp_with_assignments(cmp, assignments, state),
         Expr::Exists(name) => assignments.contains_key(name).then_some(true),
         Expr::NotExists(name) => assignments.contains_key(name).then_some(false),
-        Expr::TextIn(_) => None,
+        Expr::TextIn(_) | Expr::Once(_) => None,
     }
 }
 
@@ -603,6 +662,7 @@ fn format_prec(expr: &Expr, parent_and: bool) -> String {
         ),
         Expr::Exists(name) => format!("exists({name})"),
         Expr::NotExists(name) => format!("not_exists({name})"),
+        Expr::Once(inner) => format!("once({})", format_expr(inner)),
         Expr::TextIn(pred) => format!(
             "text_in({},{},{},{})",
             format_operand(&pred.value),
@@ -860,6 +920,7 @@ fn parse_atom(tokens: &mut Tokenizer) -> Result<Expr, String> {
 fn parse_predicate(name: String, tokens: &mut Tokenizer) -> Result<Expr, String> {
     match name.as_str() {
         "exists" | "not_exists" => parse_exists(name, tokens),
+        "once" => parse_once(tokens),
         "text_in" => parse_text_in(tokens),
         other => Err(format!("unknown predicate `{other}`")),
     }
@@ -989,6 +1050,19 @@ fn parse_exists(name: String, tokens: &mut Tokenizer) -> Result<Expr, String> {
         Ok(Expr::Exists(fact))
     } else {
         Ok(Expr::NotExists(fact))
+    }
+}
+
+/// Parse `once ( EXPR )`; the `once` keyword token is already consumed.
+fn parse_once(tokens: &mut Tokenizer) -> Result<Expr, String> {
+    match tokens.next() {
+        Some(Tok::LParen) => {}
+        _ => return Err("expected `(` after once".to_string()),
+    }
+    let inner = parse_or(tokens)?;
+    match tokens.next() {
+        Some(Tok::RParen) => Ok(Expr::Once(Box::new(inner))),
+        _ => Err("expected `)` after once(...)".to_string()),
     }
 }
 

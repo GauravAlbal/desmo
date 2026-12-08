@@ -543,6 +543,7 @@ fn walk_arg_domain(
                 flags.indirect = true;
             }
         }
+        Expr::Once(inner) => walk_arg_domain(inner, name, flags, ints, strings),
     }
 }
 
@@ -604,6 +605,7 @@ fn collect_arg_names(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::Exists(_) | Expr::NotExists(_) => {}
         Expr::TextIn(pred) => collect_arg_from_operand(&pred.value, out),
+        Expr::Once(inner) => collect_arg_names(inner, out),
     }
 }
 

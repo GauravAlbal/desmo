@@ -83,6 +83,7 @@ fn walk_unsupported(expr: &Expr, names: &Names) -> Option<Unsupported> {
         Expr::TextIn(_) => Some(Unsupported::new(
             "text_in is outside the exact SMT fragment",
         )),
+        Expr::Once(inner) => walk_unsupported(inner, names),
     }
 }
 

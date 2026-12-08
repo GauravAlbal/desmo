@@ -765,6 +765,7 @@ fn walk_expr(
             }
             None => {}
         },
+        E::Once(inner) => walk_expr(inner, def, cmd, issues),
     }
 }
 

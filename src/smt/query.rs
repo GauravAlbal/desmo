@@ -297,6 +297,7 @@ fn collect_named_sorts(
                 .or_insert_with(|| value_sort(facts.get(name).and_then(|v| v.as_ref())));
         }
         Expr::TextIn(pred) => note_operand(&pred.value, facts, args, fact_sorts, arg_sorts),
+        Expr::Once(inner) => collect_named_sorts(inner, facts, args, fact_sorts, arg_sorts),
     }
 }
 

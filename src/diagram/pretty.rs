@@ -64,6 +64,7 @@ fn pretty_expr(expr: &Expr, args: &BTreeSet<String>, diagram: bool) -> String {
             pred.min,
             pred.max
         ),
+        Expr::Once(inner) => format!("once({})", pretty_expr(inner, args, diagram)),
     }
 }
 

@@ -745,6 +745,7 @@ fn collect_kinds(expr: &Expr, out: &mut BTreeSet<GuardKind>) {
         Expr::Cmp(cmp) => {
             out.insert(kind_from_names(&names_in(&cmp.left), &names_in(&cmp.right)));
         }
+        Expr::Once(inner) => collect_kinds(inner, out),
     }
 }
 
