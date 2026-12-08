@@ -161,6 +161,21 @@ fn probe_bin(name: &str, path: &Path) -> Option<SolverBin> {
 }
 
 pub fn run_smt2(bin: &SolverBin, smt2: &str, timeout: Duration) -> Result<SolveResult, String> {
+    let cache = super::vc_cache::VcCache::from_env();
+    run_smt2_cached(bin, smt2, timeout, cache.as_ref())
+}
+
+pub fn run_smt2_cached(
+    bin: &SolverBin,
+    smt2: &str,
+    timeout: Duration,
+    cache: Option<&super::vc_cache::VcCache>,
+) -> Result<SolveResult, String> {
+    if let Some(vc_cache) = cache {
+        if let Some(hit) = vc_cache.get(bin, smt2) {
+            return Ok(hit);
+        }
+    }
     let start = Instant::now();
     let path = std::env::temp_dir().join(format!(
         "ik-smt-{}-{}-{}.smt2",
@@ -198,12 +213,16 @@ pub fn run_smt2(bin: &SolverBin, smt2: &str, timeout: Duration) -> Result<SolveR
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(SolveResult {
+    let result = SolveResult {
         reply: classify_reply(&raw),
         model: parse_model(&raw),
         raw,
         ms: start.elapsed().as_millis(),
-    })
+    };
+    if let Some(vc_cache) = cache {
+        let _ = vc_cache.put(bin, smt2, &result);
+    }
+    Ok(result)
 }
 
 fn classify_reply(raw: &str) -> SolverReply {
