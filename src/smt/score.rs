@@ -197,12 +197,37 @@ fn smt_cli(args: &[String]) -> Result<String, String> {
             .map(|row| row.obligation_id.clone())
             .collect(),
     };
+    let triage_depth = flags
+        .get("triage-depth")
+        .map(|raw| {
+            raw.parse::<usize>()
+                .map_err(|_| format!("invalid --triage-depth `{raw}`"))
+        })
+        .transpose()?;
     let mut rows = Vec::new();
     for id in ids {
         let Some(target) = parse_target(&id) else {
             continue;
         };
-        let report = analyze_target(&def, &compiled, &id, target, z3.as_ref(), cvc5.as_ref());
+        let report =
+            analyze_target(&def, &compiled, &id, target.clone(), z3.as_ref(), cvc5.as_ref());
+        let cti_triage = triage_depth.map(|k| {
+            match super::solve::triage_cti_reachability(&def, &compiled, &target, k, z3.as_ref()) {
+                super::solve::CtiTriageVerdict::ReachableBug { depth, trace } => json!({
+                    "kind": "reachable_bug",
+                    "depth": depth,
+                    "trace": trace,
+                }),
+                super::solve::CtiTriageVerdict::UnreachablePrestateCti { checked_depth } => json!({
+                    "kind": "unreachable_prestate_cti",
+                    "checked_depth": checked_depth,
+                }),
+                super::solve::CtiTriageVerdict::Inconclusive { reason } => json!({
+                    "kind": "inconclusive",
+                    "reason": reason,
+                }),
+            }
+        });
         rows.push(json!({
             "id": report.id,
             "status": status_name(report.status),
@@ -215,6 +240,7 @@ fn smt_cli(args: &[String]) -> Result<String, String> {
             "z3": report.z3,
             "cvc5": report.cvc5,
             "replay": report.replay,
+            "cti_triage": cti_triage,
         }));
     }
     Ok(format!(

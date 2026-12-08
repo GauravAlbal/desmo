@@ -1005,6 +1005,79 @@ pub fn parse_target(id: &str) -> Option<Target> {
     }
 }
 
+/// Bounded Counterexample-to-Induction (CTI) reachability triage classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CtiTriageVerdict {
+    ReachableBug { depth: usize, trace: String },
+    UnreachablePrestateCti { checked_depth: usize },
+    Inconclusive { reason: String },
+}
+
+/// Classify a Horn/SMT proof target within `<= triage_depth` steps from `Init`:
+/// - `ReachableBug`: bounded BMC found a trace replayed by the kernel at `depth <= triage_depth`.
+/// - `UnreachablePrestateCti`: bounded BMC proved `UNSAT` for all depths `0..=triage_depth`.
+/// - `Inconclusive`: solver missing, unsupported fragment, or `unknown` within `triage_depth`.
+pub fn triage_cti_reachability(
+    def: &Definition,
+    machine: &CompiledMachine,
+    target: &Target,
+    triage_depth: usize,
+    z3: Option<&SolverBin>,
+) -> CtiTriageVerdict {
+    if let Some(z3_bin) = z3 {
+        if let Some(report) = initial_state_witness(def, "triage", target, z3_bin) {
+            return CtiTriageVerdict::ReachableBug {
+                depth: 0,
+                trace: report.replay.unwrap_or_else(|| "initial state".to_string()),
+            };
+        }
+        for depth in 1..=triage_depth {
+            let query = match encode_bmc(def, target, depth) {
+                Ok(q) => q,
+                Err(u) => {
+                    return CtiTriageVerdict::Inconclusive {
+                        reason: format!("unsupported at depth {depth}: {}", u.reason),
+                    };
+                }
+            };
+            let z = match run_smt2(z3_bin, &query.text, Duration::from_secs(8)) {
+                Ok(res) => res,
+                Err(e) => return CtiTriageVerdict::Inconclusive { reason: e },
+            };
+            match z.reply {
+                SolverReply::Sat => {
+                    if let Some(rep) =
+                        replay_bmc(def, machine, "triage", target, &query, &z, depth, z3_bin)
+                    {
+                        if rep.status == ProofStatus::Witness {
+                            return CtiTriageVerdict::ReachableBug {
+                                depth,
+                                trace: rep.replay.unwrap_or_default(),
+                            };
+                        }
+                    }
+                    return CtiTriageVerdict::Inconclusive {
+                        reason: format!("sat at depth {depth} did not replay"),
+                    };
+                }
+                SolverReply::Unsat => continue,
+                SolverReply::Unknown(reason) => {
+                    return CtiTriageVerdict::Inconclusive {
+                        reason: format!("solver returned unknown at depth {depth}: {reason}"),
+                    };
+                }
+            }
+        }
+        CtiTriageVerdict::UnreachablePrestateCti {
+            checked_depth: triage_depth,
+        }
+    } else {
+        CtiTriageVerdict::Inconclusive {
+            reason: "z3 not installed".to_string(),
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors horn_impossible context without extra wrapper struct"

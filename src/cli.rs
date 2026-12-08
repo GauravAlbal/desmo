@@ -214,7 +214,7 @@ const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         group: "Advanced & Adapters",
         name: "smt",
-        usage: "       ik smt --machine <def.toml> [--target <obligation_id>]",
+        usage: "       ik smt --machine <def.toml> [--target <obligation_id>] [--triage-depth <k>]",
         run: crate::smt::run_smt_cli,
     },
     Subcommand {

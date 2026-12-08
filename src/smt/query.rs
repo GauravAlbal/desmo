@@ -626,8 +626,6 @@ fn transition_formula(
         format!("(= |{pre}out| {})", smt_int(trans.outcome_index as i64)),
         selectable_formula(trans, &arg_names(&lowered.names, trans), pre)?,
         format!("(= |{post}st| {})", smt_int(dest)),
-        format!("(= |{post}cmd| {})", smt_int(trans.command_index as i64)),
-        format!("(= |{post}out| {})", smt_int(trans.outcome_index as i64)),
     ];
     parts.extend(assignment_formulas(lowered, trans, pre, post)?);
     Ok(conjunct(&parts))
