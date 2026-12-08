@@ -3,7 +3,7 @@ members = [".", "crates/desmo-contract", "crates/desmo-trace", "crates/desmo-ver
 
 [package]
 name = "invariant-kernel"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 description = "Reusable pure invariant runtime: machine contract, declarative machines, durable SQLite store, strict canonical JSON CLI"
 license = "MIT OR Apache-2.0"

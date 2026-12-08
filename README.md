@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/GauravAlbal/desmo/actions/workflows/ci.yml"><img src="https://github.com/GauravAlbal/desmo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/GauravAlbal/desmo/releases/tag/v0.7.1"><img src="https://img.shields.io/github/v/release/GauravAlbal/desmo?style=flat-square&color=f97316" alt="Release v0.7.1" /></a>
+  <a href="https://github.com/GauravAlbal/desmo/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/GauravAlbal/desmo?style=flat-square&color=f97316" alt="Release v0.8.0" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20arm64%20%C2%B7%20Linux%20x86__64-black?style=flat-square" alt="Platforms" />
 </p>
@@ -148,17 +148,17 @@ paid, _ := order.Command(ctx, "pay", map[string]any{"payment_ref": "ch_1042"}) /
 ```
 
 <details>
-<summary>Manual SDK install from GitHub Releases v0.7.1 (not yet on npm / PyPI)</summary>
+<summary>Manual SDK install from GitHub Releases v0.8.0 (not yet on npm / PyPI)</summary>
 
 - **TypeScript / Node** (macOS arm64; swap `darwin-arm64` → `linux-x64` for Linux x86_64):
   ```bash
-  curl -fsSLO https://github.com/GauravAlbal/desmo/releases/download/v0.7.1/desmo-runtime-0.7.1.tgz
-  curl -fsSLO https://github.com/GauravAlbal/desmo/releases/download/v0.7.1/desmo-darwin-arm64-0.7.1.tgz
-  npm install --no-audit --no-fund --ignore-scripts ./desmo-runtime-0.7.1.tgz ./desmo-darwin-arm64-0.7.1.tgz
+  curl -fsSLO https://github.com/GauravAlbal/desmo/releases/download/v0.8.0/desmo-runtime-0.8.0.tgz
+  curl -fsSLO https://github.com/GauravAlbal/desmo/releases/download/v0.8.0/desmo-darwin-arm64-0.8.0.tgz
+  npm install --no-audit --no-fund --ignore-scripts ./desmo-runtime-0.8.0.tgz ./desmo-darwin-arm64-0.8.0.tgz
   ```
-- **Python** (requires `ik` installed): `pip install https://github.com/GauravAlbal/desmo/releases/download/v0.7.1/invariant_kernel-0.7.1-py3-none-any.whl`
-- **Go**: `go get github.com/GauravAlbal/desmo/go@go/v0.7.1`
-- **From source**: `cargo install --git https://github.com/GauravAlbal/desmo --tag v0.7.1 --bin ik`
+- **Python** (requires `ik` installed): `pip install https://github.com/GauravAlbal/desmo/releases/download/v0.8.0/invariant_kernel-0.8.0-py3-none-any.whl`
+- **Go**: `go get github.com/GauravAlbal/desmo/go@go/v0.8.0`
+- **From source**: `cargo install --git https://github.com/GauravAlbal/desmo --tag v0.8.0 --bin ik`
 
 </details>
 
@@ -178,13 +178,13 @@ Desmo does **not** claim to be "formally verified" end-to-end ([`docs/assurance.
 
 1. **No unbounded inductive proofs or guarded deadlock-freedom proofs:** `ik check` runs bounded corpus BFS (with optional `--bound` domain pruning, deterministic seeded deep simulation `--simulate`, and optional SMT unreachability) rather than k-induction or unbounded liveness proofs; unexplored invariant violations refuse at runtime (`IK_INVARIANT_FAILED`).
 2. **No cross-aggregate atomic invariants or distributed consensus:** Each transaction enforces invariants on one `aggregate_id` in local SQLite (no cross-account conservation or Raft/Paxos consensus).
-3. **No multi-replica shared SQLite or `ik serve` network daemon in `0.7.1`:** Stores are single-node local SQLite; use read-only audit or single-writer projection (`kernel.events()`) for multi-container web apps.
+3. **No multi-replica shared SQLite or `ik serve` network daemon in `0.8.0`:** Stores are single-node local SQLite; use read-only audit or single-writer projection (`kernel.events()`) for multi-container web apps.
 4. **No cryptographic caller authentication on capability tokens:** `(generation, nonce)` is deterministic optimistic-concurrency staleness fencing, not a secret against untrusted callers.
 5. **No automatic historical-state schema migrator:** Aggregates pin `(machine_id, version, spec_hash)` strictly; deploy new versions for new aggregates while older ones drain.
 6. **No whole-program static anti-bypass proof:** `ik guard` scans configured source paths for status-table writes rather than proving full-program dataflow isolation.
 7. **No exactly-once external side effects:** External effects are at-least-once with kernel-bound `idempotency_key` attribution; downstream sinks must honor the key.
 8. **No OS sandbox for external Python reducers:** `kernel.reducer` is a cooperative deterministic-reducer contract, not an isolation sandbox.
-9. **No npm or PyPI registry packages in `0.7.1`:** Node tarballs and Python wheels ship directly on GitHub Releases with `SHA256SUMS`; Go installs via `go/v0.7.1`.
+9. **No npm or PyPI registry packages in `0.8.0`:** Node tarballs and Python wheels ship directly on GitHub Releases with `SHA256SUMS`; Go installs via `go/v0.8.0`.
 
 ## Documentation
 
@@ -192,4 +192,4 @@ Desmo does **not** claim to be "formally verified" end-to-end ([`docs/assurance.
 
 ---
 
-**Protocol `1.0` · Runtime `0.7.1` · Store schema `4`** (`ikaros.trace.v2` wire compatibility preserved). Named after the *desmodromic valve*. Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+**Protocol `1.0` · Runtime `0.8.0` · Store schema `4`** (`ikaros.trace.v2` wire compatibility preserved). Named after the *desmodromic valve*. Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

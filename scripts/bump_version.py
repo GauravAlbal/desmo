@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 TARGETS = [
     "Cargo.toml",
+    "crates/*/Cargo.toml",
     "SOURCE_VERSION_POLICY",
     "install.sh",
     "src/protocol.rs",
