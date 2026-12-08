@@ -195,6 +195,12 @@ const SUBCOMMANDS: &[Subcommand] = &[
     },
     Subcommand {
         group: "Advanced & Adapters",
+        name: "skill",
+        usage: "       ik skill [show <topic>] [--json] | list [--json] | install [--dir <project>] [--target <dir>] [--force]",
+        run: crate::skill_cmd::run,
+    },
+    Subcommand {
+        group: "Advanced & Adapters",
         name: "analysis",
         usage: "       ik analysis describe|run|validate-result|conformance ...",
         run: crate::analysis::run_cli,
